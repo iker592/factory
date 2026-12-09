@@ -70,7 +70,7 @@ def test_sandbox_executor_run_command(mock_repo: Path) -> None:
     assert exit_code != 0
 
     # Test timeout (should return 124)
-    exit_code, stdout, stderr = executor.run_command("sleep 10", timeout=1)
+    exit_code, stdout, _stderr = executor.run_command("sleep 10", timeout=1)
     assert exit_code == 124
 
 

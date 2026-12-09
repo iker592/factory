@@ -36,11 +36,8 @@ def test_build_dataset_command_success(
 
 def test_build_dataset_command_missing_file(
     tmp_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test build-dataset with missing files."""
-    import argparse
-
     args = argparse.Namespace(
         runs_log=str(tmp_dir / "nonexistent.jsonl"),
         transcripts_dir=str(tmp_dir / "transcripts"),
@@ -54,8 +51,6 @@ def test_build_dataset_command_missing_file(
 
 def test_cli_version(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     """Test --version flag."""
-    import sys
-
     monkeypatch.setattr(sys, "argv", ["factory-train", "--version"])
 
     try:
