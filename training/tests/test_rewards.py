@@ -15,7 +15,7 @@ def test_compute_shaped_reward() -> None:
     reward = compute_shaped_reward(
         typecheck_passed=True,
         lint_passed=True,
-        tests_passed=True,
+        _tests_passed=True,
         test_pass_fraction=1.0,
         code_length=100,
     )
@@ -26,7 +26,7 @@ def test_compute_shaped_reward() -> None:
     reward = compute_shaped_reward(
         typecheck_passed=True,
         lint_passed=False,
-        tests_passed=False,
+        _tests_passed=False,
         test_pass_fraction=0.0,
         code_length=100,
     )
@@ -37,7 +37,7 @@ def test_compute_shaped_reward() -> None:
     reward = compute_shaped_reward(
         typecheck_passed=True,
         lint_passed=True,
-        tests_passed=False,
+        _tests_passed=False,
         test_pass_fraction=0.5,
         code_length=100,
     )
@@ -48,7 +48,7 @@ def test_compute_shaped_reward() -> None:
     reward = compute_shaped_reward(
         typecheck_passed=True,
         lint_passed=True,
-        tests_passed=True,
+        _tests_passed=True,
         test_pass_fraction=1.0,
         code_length=10000,
     )
