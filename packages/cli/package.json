@@ -1,0 +1,16 @@
+{
+  "name": "@factory/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "factory": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc --build",
+    "clean": "rm -rf dist *.tsbuildinfo"
+  },
+  "dependencies": {
+    "@factory/sdk": "*",
+    "commander": "^12.1.0"
+  }
+}
