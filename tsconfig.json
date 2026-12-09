@@ -16,8 +16,10 @@
     "exactOptionalPropertyTypes": true,
     "skipLibCheck": true
   },
+  "exclude": ["apps", "dist", "node_modules"],
   "references": [
     { "path": "./packages/sdk" },
+    { "path": "./packages/observability" },
     { "path": "./packages/cli" }
   ]
 }
