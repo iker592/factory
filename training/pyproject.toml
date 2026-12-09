@@ -62,6 +62,10 @@ warn_no_return = true
 warn_unreachable = true
 strict_equality = true
 
+[[tool.mypy.overrides]]
+module = ["torch.*", "transformers.*", "datasets.*", "peft.*", "trl.*"]
+ignore_missing_imports = true
+
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.10"

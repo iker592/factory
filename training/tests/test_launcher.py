@@ -28,9 +28,9 @@ def test_estimate_cost_h200() -> None:
     assert cost["flavor"] == "h200"
     assert cost["gpu"] == "H200"
     assert cost["gpu_count"] == 1
-    assert cost["usd_per_hour"] == 4.00
-    # 60 minutes / 60 * $4.00 = $4.00
-    assert cost["estimated_cost_usd"] == pytest.approx(4.0, abs=0.01)
+    assert cost["usd_per_hour"] == 5.00
+    # 60 minutes / 60 * $5.00 = $5.00
+    assert cost["estimated_cost_usd"] == pytest.approx(5.0, abs=0.01)
 
 
 def test_estimate_cost_2x_h200() -> None:
@@ -40,9 +40,9 @@ def test_estimate_cost_2x_h200() -> None:
     assert cost["flavor"] == "2x h200"
     assert cost["gpu"] == "H200"
     assert cost["gpu_count"] == 2
-    assert cost["usd_per_hour"] == 8.00
-    # 30 minutes / 60 * $8.00 = $4.00
-    assert cost["estimated_cost_usd"] == pytest.approx(4.0, abs=0.01)
+    assert cost["usd_per_hour"] == 10.00
+    # 30 minutes / 60 * $10.00 = $5.00
+    assert cost["estimated_cost_usd"] == pytest.approx(5.0, abs=0.01)
 
 
 def test_estimate_cost_invalid_flavor() -> None:

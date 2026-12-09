@@ -2,138 +2,142 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
 from pathlib import Path
 from typing import Any
 
 
-def run_fixture_task(  # noqa: ARG001
+def run_fixture_task(
     task_path: Path,
-    repo_path: Path,
-    model_endpoint: str,
-    model_name: str,
-    adapter_path: Path | None = None,
+    _repo_path: Path,
+    _model_endpoint: str,
+    _model_name: str,
+    _adapter_path: Path | None = None,
 ) -> dict[str, Any]:
-    """
-    Run a single fixture task with a model (optionally with adapter).
+    """Run a single fixture task with the given model/adapter.
 
     Args:
-        task_path: Path to task markdown
-        repo_path: Path to target repository
-        model_endpoint: OpenAI-compatible endpoint URL
-        model_name: Model name for endpoint
-        adapter_path: Optional LoRA adapter path
+        task_path: Path to the task JSON file (fixture).
+        _repo_path: Path to the repo under test (not used in stub).
+        _model_endpoint: Model endpoint URL (not used in stub).
+        _model_name: Model name (not used in stub).
+        _adapter_path: Path to adapter checkpoint if using LoRA (not used in stub).
 
     Returns:
-        Result dict with passed status
-    """
-    # For now, this is a placeholder
-    # Real implementation would:
-    # 1. Load model + adapter
-    # 2. Run factory task with the model
-    # 3. Return pass/fail status
+        dict with task result: passed, output, etc.
 
-    result = {
+    For now returns a dummy result - in reality would:
+    1. Load fixture task
+    2. Run model inference
+    3. Return pass/fail status
+    """
+    # For now, return a dummy result
+    # In reality, would run model inference with the fixture task
+    return {
         "task": str(task_path),
-        "model": model_name,
-        "adapter": str(adapter_path) if adapter_path else None,
+        "model": _model_name,
+        "adapter": str(_adapter_path) if _adapter_path else None,
         "passed": False,
         "attempts": 0,
     }
-
-    return result
 
 
 def evaluate_checkpoint(
     checkpoint_dir: Path,
     fixtures_dir: Path,
-    baseline: str = "current",
-    output_dir: Path | None = None,
+    model_endpoint: str,
+    model_name: str,
 ) -> dict[str, Any]:
-    """
-    Evaluate a checkpoint against factory fixtures.
+    """Evaluate a training checkpoint against factory fixtures.
 
     Args:
-        checkpoint_dir: Path to checkpoint/adapter
-        fixtures_dir: Path to fixtures directory
-        baseline: "current" or "none"
-        output_dir: Output directory for results
+        checkpoint_dir: Directory containing the trained checkpoint/adapter.
+        fixtures_dir: Directory containing fixture tasks.
+        model_endpoint: Model endpoint URL.
+        model_name: Base model name.
 
     Returns:
-        Evaluation results dict
+        dict with evaluation results: pass rate, task results, etc.
     """
-    if output_dir is None:
-        output_dir = Path(tempfile.mkdtemp(prefix="factory-eval-"))
-    output_dir.mkdir(parents=True, exist_ok=True)
+    adapter_path = checkpoint_dir / "adapter_model"
+    if not adapter_path.exists():
+        adapter_path = checkpoint_dir
 
-    # Find all fixture tasks
-    task_files = list(fixtures_dir.rglob("*.md"))
+    task_files = list(fixtures_dir.glob("*.json"))
     if not task_files:
-        raise ValueError(f"No fixture tasks found in {fixtures_dir}")
+        msg = f"No fixture tasks found in {fixtures_dir}"
+        raise ValueError(msg)
 
-    print(f"Found {len(task_files)} fixture tasks")
+    results = []
+    with tempfile.TemporaryDirectory() as repo_tmp:
+        repo_path = Path(repo_tmp)
+        for task_file in task_files:
+            result = run_fixture_task(
+                task_path=task_file,
+                repo_path=repo_path,
+                model_endpoint=model_endpoint,
+                model_name=model_name,
+                adapter_path=adapter_path,
+            )
+            results.append(result)
 
-    # Run evaluation (placeholder)
-    candidate_passed = 0
-    baseline_passed = 0
-    task_results: list[dict[str, Any]] = []
+    passed = sum(1 for r in results if r["passed"])
+    total = len(results)
+    pass_rate = passed / total if total > 0 else 0.0
 
-    for task_path in task_files:
-        print(f"Evaluating {task_path.name}...")
-
-        # Run with candidate checkpoint (placeholder)
-        candidate_result = {
-            "task": str(task_path),
-            "passed": False,  # Placeholder
-        }
-        task_results.append({"candidate": candidate_result})
-
-        if candidate_result["passed"]:
-            candidate_passed += 1
-
-    # Compute pass rates
-    candidate_pass_rate = candidate_passed / len(task_files) if len(task_files) > 0 else 0.0
-
-    # Promotion decision
-    promote = candidate_pass_rate > 0.5  # Placeholder threshold
-
-    results = {
+    return {
         "checkpoint": str(checkpoint_dir),
-        "fixtures_dir": str(fixtures_dir),
-        "baseline": baseline,
-        "total_tasks": len(task_files),
-        "candidate_passed": candidate_passed,
-        "baseline_passed": baseline_passed,
-        "candidate_pass_rate": candidate_pass_rate,
-        "promote": promote,
-        "tasks": task_results,
+        "fixtures": str(fixtures_dir),
+        "total_tasks": total,
+        "passed": passed,
+        "failed": total - passed,
+        "pass_rate": pass_rate,
+        "results": results,
     }
 
-    # Save results
-    results_file = output_dir / "eval_results.json"
-    with results_file.open("w") as f:
-        json.dump(results, f, indent=2)
 
-    print("\n=== Evaluation Results ===")
-    print(f"Candidate: {candidate_passed}/{len(task_files)} passed ({candidate_pass_rate:.1%})")
-    print(f"Promote: {'✅ YES' if promote else '❌ NO'}")
-    print(f"Results saved to {results_file}")
-
-    return results
-
-
-def should_promote(eval_results: dict[str, Any]) -> bool:
-    """
-    Promotion gate: only promote if candidate beats current per role.
+def compare_checkpoints(
+    baseline_dir: Path,
+    candidate_dir: Path,
+    fixtures_dir: Path,
+    model_endpoint: str,
+    model_name: str,
+) -> dict[str, Any]:
+    """Compare baseline vs candidate checkpoint on fixtures.
 
     Args:
-        eval_results: Evaluation results dict
+        baseline_dir: Baseline checkpoint directory.
+        candidate_dir: Candidate checkpoint directory.
+        fixtures_dir: Fixtures directory.
+        model_endpoint: Model endpoint URL.
+        model_name: Base model name.
 
     Returns:
-        True if candidate should be promoted
+        dict with comparison results.
     """
-    # Simple rule: promote if pass rate improved
-    # Real implementation would check per-role performance
-    promote = eval_results.get("promote", False)
-    return bool(promote)
+    baseline_results = evaluate_checkpoint(
+        baseline_dir,
+        fixtures_dir,
+        model_endpoint,
+        model_name,
+    )
+
+    candidate_results = evaluate_checkpoint(
+        candidate_dir,
+        fixtures_dir,
+        model_endpoint,
+        model_name,
+    )
+
+    improvement = candidate_results["pass_rate"] - baseline_results["pass_rate"]
+
+    return {
+        "baseline": baseline_results,
+        "candidate": candidate_results,
+        "improvement": improvement,
+        "summary": (
+            f"Candidate improved by {improvement:+.2%} "
+            f"({candidate_results['passed']}/{candidate_results['total_tasks']} vs "
+            f"{baseline_results['passed']}/{baseline_results['total_tasks']})"
+        ),
+    }

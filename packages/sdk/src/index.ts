@@ -45,3 +45,9 @@ export type { Runtime, RuntimeMessage, CompletionRequest, CompletionResponse, St
 export type { SwarmRole, ModelConfig, RoleConfig } from './config.js';
 export type { UsageRecord } from './usage.js';
 export type { TranscriptEntry } from './streaming.js';
+
+// Notion intake
+export { RealNotionClient } from './notion-client.js';
+export { IntakeWorker } from './intake-worker.js';
+export type { NotionClient, NotionTicket, NotionUpdateRequest } from './notion-client.js';
+export type { IntakeWorkerConfig, IntakeResult, IntakeWorkerState } from './intake-worker.js';

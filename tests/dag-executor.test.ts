@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { DagExecutor } from '../packages/sdk/src/dag-executor.js';
 import type { DagSpec, DagNode } from '../packages/sdk/src/dag-types.js';
-import type { Runtime, CompletionRequest, CompletionResponse } from '../packages/sdk/src/runtime.js';
+import type { Runtime, CompletionRequest, CompletionResponse, StreamEvent } from '../packages/sdk/src/runtime.js';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -44,7 +44,7 @@ class FakeDagRuntime implements Runtime {
     };
   }
 
-  async streamComplete(_request: CompletionRequest, _onEvent: (event: { type: string; timestamp: number; data: unknown }) => void): Promise<CompletionResponse> {
+  async streamComplete(_request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
     return this.complete(_request);
   }
 }
