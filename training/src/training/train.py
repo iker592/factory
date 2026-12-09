@@ -1,13 +1,24 @@
-"""SFT warm start + GRPO training with LoRA via TRL."""
+"""Training pipeline: SFT warm start + GRPO fine-tuning."""
 
 from __future__ import annotations
 
 import json
-import os
-import time
 from pathlib import Path
 from typing import Any
 
+# GPU-heavy imports at top level (train.py is a job entrypoint, not imported by CPU tests)
+import torch
+from datasets import load_dataset
+from peft import LoraConfig, PeftModel, get_peft_model
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    Trainer,
+    TrainingArguments,
+)
+from trl import GRPOConfig, GRPOTrainer
+
+from training.rewards import batch_reward_function
 from training.types import TrainingConfig
 
 
@@ -52,21 +63,6 @@ def build_sft_trainer(config: TrainingConfig) -> tuple[Any, Any, Any]:
     Returns:
         Tuple of (trainer, tokenizer, model)
     """
-    try:
-        import torch
-        from datasets import load_dataset
-        from peft import LoraConfig, get_peft_model
-        from transformers import (
-            AutoModelForCausalLM,
-            AutoTokenizer,
-            Trainer,
-            TrainingArguments,
-        )
-    except ImportError as e:
-        raise ImportError(
-            "Training dependencies not installed. Run: pip install -e '.[train]'"
-        ) from e
-
     # Load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(config.model)
     if tokenizer.pad_token is None:
@@ -78,7 +74,7 @@ def build_sft_trainer(config: TrainingConfig) -> tuple[Any, Any, Any]:
         # HuggingFace dataset
         dataset = load_dataset(config.dataset, split="train")
     else:
-        # Local dataset
+        # Local JSON file
         dataset = load_dataset("json", data_files=config.dataset, split="train")
 
     # Load model
@@ -87,28 +83,18 @@ def build_sft_trainer(config: TrainingConfig) -> tuple[Any, Any, Any]:
         torch_dtype=torch.bfloat16,
         device_map={"": 0},
     )
-    model.config.use_cache = False
-    if hasattr(model, "enable_input_require_grads"):
-        model.enable_input_require_grads()
 
-    # Apply LoRA
+    # Add LoRA
     lora_config = LoraConfig(
         r=config.lora_r,
         lora_alpha=config.lora_alpha,
         lora_dropout=config.lora_dropout,
+        target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
     )
     model = get_peft_model(model, lora_config)
+    model.print_trainable_parameters()
 
     # Training arguments
     training_args = TrainingArguments(
@@ -123,8 +109,9 @@ def build_sft_trainer(config: TrainingConfig) -> tuple[Any, Any, Any]:
         save_strategy="steps",
         save_steps=config.sft_steps // 4,
         max_steps=config.sft_steps,
+        gradient_accumulation_steps=1,
         gradient_checkpointing=True,
-        report_to="none",
+        remove_unused_columns=False,
     )
 
     trainer = Trainer(
@@ -147,20 +134,6 @@ def build_grpo_trainer(
     Returns:
         Tuple of (trainer, tokenizer)
     """
-    try:
-        import torch
-        from datasets import load_dataset
-        from peft import LoraConfig
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-        from trl import GRPOConfig, GRPOTrainer
-    except ImportError as e:
-        raise ImportError(
-            "Training dependencies not installed. Run: pip install -e '.[train]'"
-        ) from e
-
-    # Import reward function
-    from training.rewards import batch_reward_function
-
     # Load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(config.model)
     if tokenizer.pad_token is None:
@@ -175,8 +148,6 @@ def build_grpo_trainer(
 
     # Load model (from SFT checkpoint if provided)
     if sft_checkpoint:
-        from peft import PeftModel
-
         base_model = AutoModelForCausalLM.from_pretrained(
             config.model,
             torch_dtype=torch.bfloat16,
@@ -189,57 +160,33 @@ def build_grpo_trainer(
             torch_dtype=torch.bfloat16,
             device_map={"": 0},
         )
-
-    model.config.use_cache = False
-    if hasattr(model, "enable_input_require_grads"):
-        model.enable_input_require_grads()
-
-    # LoRA config (if not already applied from SFT)
-    lora_config = LoraConfig(
-        r=config.lora_r,
-        lora_alpha=config.lora_alpha,
-        lora_dropout=config.lora_dropout,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
-    )
+        # Add fresh LoRA if no SFT checkpoint
+        lora_config = LoraConfig(
+            r=config.lora_r,
+            lora_alpha=config.lora_alpha,
+            lora_dropout=config.lora_dropout,
+            target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_config)
 
     # GRPO config
     grpo_config = GRPOConfig(
         output_dir=str(Path(config.output_dir) / "grpo"),
-        learning_rate=config.learning_rate,
-        lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
         per_device_train_batch_size=config.batch_size,
-        gradient_accumulation_steps=4,
-        num_generations=4,
-        generation_batch_size=config.batch_size,
-        max_completion_length=512,
-        max_prompt_length=1024,
-        temperature=0.8,
+        gradient_accumulation_steps=1,
+        learning_rate=config.learning_rate,
         max_steps=config.grpo_steps,
-        logging_steps=5,
-        save_strategy="steps",
-        save_steps=config.grpo_steps // 10,
         bf16=True,
+        logging_steps=10,
+        save_strategy="steps",
+        save_steps=config.grpo_steps // 4,
         gradient_checkpointing=True,
-        report_to="none",
-        remove_unused_columns=False,
-        use_vllm=False,
-        beta=0.0,
-        mask_truncated_completions=True,
     )
 
     # Wrap reward function for GRPO
-    def reward_fn(completions: list[Any], **kwargs: Any) -> list[float]:
+    def reward_fn(completions: list[str], **_kwargs: dict[str, Any]) -> list[float]:
         # Extract repo info from dataset examples
         # For now, use a placeholder; real implementation needs repo paths
         repo_paths = [Path() for _ in completions]
@@ -252,24 +199,22 @@ def build_grpo_trainer(
         args=grpo_config,
         train_dataset=dataset,
         processing_class=tokenizer,
-        peft_config=lora_config if not sft_checkpoint else None,
     )
 
     return trainer, tokenizer
 
 
-def run_training(config: TrainingConfig, skip_sft: bool = False) -> dict[str, Any]:
+def run_training(config: TrainingConfig) -> dict[str, Any]:
     """
-    Run full training pipeline: SFT warm start + GRPO.
+    Run full training pipeline: SFT warm start + GRPO fine-tuning.
 
     Args:
         config: Training configuration
-        skip_sft: Skip SFT warm start (use base model for GRPO)
 
     Returns:
         Training results dict
     """
-    os.makedirs(config.output_dir, exist_ok=True)
+    Path(config.output_dir).mkdir(parents=True, exist_ok=True)
 
     # Check model compatibility
     compat = check_model_compatibility(config.model)
@@ -284,72 +229,75 @@ def run_training(config: TrainingConfig, skip_sft: bool = False) -> dict[str, An
         "compatibility": compat,
     }
 
-    sft_checkpoint = None
-
-    # SFT phase
-    if not skip_sft:
+    # Phase 1: SFT warm start
+    if config.sft_steps > 0:
         print(f"\n=== SFT Phase ({config.sft_steps} steps) ===")
-        t0 = time.time()
         try:
             sft_trainer, tokenizer, model = build_sft_trainer(config)
             sft_result = sft_trainer.train()
+            print(f"SFT training complete. Loss: {sft_result.training_loss:.4f}")
 
             # Save SFT checkpoint
-            sft_checkpoint_dir = Path(config.output_dir) / "sft_final"
-            sft_checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(sft_checkpoint_dir))
-            tokenizer.save_pretrained(str(sft_checkpoint_dir))
-            sft_checkpoint = sft_checkpoint_dir
+            sft_checkpoint = Path(config.output_dir) / "sft_checkpoint"
+            sft_checkpoint.mkdir(exist_ok=True)
+            model.save_pretrained(sft_checkpoint)
+            tokenizer.save_pretrained(sft_checkpoint)
 
             results["sft"] = {
                 "status": "success",
-                "steps": sft_trainer.state.global_step,
-                "duration_seconds": time.time() - t0,
+                "loss": sft_result.training_loss,
                 "checkpoint": str(sft_checkpoint),
             }
-            print(f"SFT complete: {sft_trainer.state.global_step} steps in {time.time() - t0:.1f}s")
-
         except Exception as e:
-            results["sft"] = {
-                "status": "failed",
-                "error": str(e),
-                "duration_seconds": time.time() - t0,
-            }
             print(f"SFT failed: {e}")
+            results["sft"] = {"status": "failed", "error": str(e)}
             return results
+    else:
+        sft_checkpoint = None
+        results["sft"] = {"status": "skipped"}
 
-    # GRPO phase
-    print(f"\n=== GRPO Phase ({config.grpo_steps} steps) ===")
-    t0 = time.time()
-    try:
-        grpo_trainer, tokenizer = build_grpo_trainer(config, sft_checkpoint)
-        grpo_result = grpo_trainer.train()
+    # Phase 2: GRPO fine-tuning
+    if config.grpo_steps > 0:
+        print(f"\n=== GRPO Phase ({config.grpo_steps} steps) ===")
+        try:
+            grpo_trainer, tokenizer = build_grpo_trainer(config, sft_checkpoint)
+            grpo_result = grpo_trainer.train()
+            print(f"GRPO training complete. Loss: {grpo_result.training_loss:.4f}")
 
-        # Save final adapter
-        adapter_dir = Path(config.output_dir) / "adapter_final"
-        adapter_dir.mkdir(parents=True, exist_ok=True)
-        grpo_trainer.model.save_pretrained(str(adapter_dir))
-        tokenizer.save_pretrained(str(adapter_dir))
+            # Save final adapter
+            final_adapter = Path(config.output_dir) / "adapter_final"
+            final_adapter.mkdir(exist_ok=True)
+            grpo_trainer.model.save_pretrained(final_adapter)
+            tokenizer.save_pretrained(final_adapter)
 
-        results["grpo"] = {
-            "status": "success",
-            "steps": grpo_trainer.state.global_step,
-            "duration_seconds": time.time() - t0,
-            "adapter": str(adapter_dir),
-        }
-        print(f"GRPO complete: {grpo_trainer.state.global_step} steps in {time.time() - t0:.1f}s")
+            results["grpo"] = {
+                "status": "success",
+                "loss": grpo_result.training_loss,
+                "adapter": str(final_adapter),
+            }
+        except Exception as e:
+            print(f"GRPO failed: {e}")
+            results["grpo"] = {"status": "failed", "error": str(e)}
+            return results
+    else:
+        results["grpo"] = {"status": "skipped"}
 
-    except Exception as e:
-        results["grpo"] = {
-            "status": "failed",
-            "error": str(e),
-            "duration_seconds": time.time() - t0,
-        }
-        print(f"GRPO failed: {e}")
-
-    # Save results
-    results_file = Path(config.output_dir) / "training_results.json"
-    with results_file.open("w") as f:
-        json.dump(results, f, indent=2)
-
+    results["status"] = "complete"
     return results
+
+
+def main(config_path: str) -> dict[str, Any]:
+    """
+    Entry point for training job.
+
+    Args:
+        config_path: Path to training config JSON
+
+    Returns:
+        Training results dict
+    """
+    with Path(config_path).open() as f:
+        config_dict = json.load(f)
+    config = TrainingConfig(**config_dict)
+
+    return run_training(config)

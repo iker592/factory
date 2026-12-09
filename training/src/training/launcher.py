@@ -7,9 +7,25 @@ import hashlib
 import os
 import subprocess
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from training.types import FLAVOR_SPECS
+
+
+@dataclass(frozen=True)
+class LaunchOptions:
+    """HF Jobs launch options."""
+
+    model: str
+    dataset: str
+    flavor: str = "a10g-small"
+    timeout: str = "90m"
+    name: str | None = None
+    confirm: bool = False
+    push_repo: str | None = None
+    sft_steps: int = 100
+    grpo_steps: int = 500
 
 
 def estimate_cost(flavor: str, timeout_minutes: int) -> dict[str, Any]:
@@ -24,7 +40,8 @@ def estimate_cost(flavor: str, timeout_minutes: int) -> dict[str, Any]:
         Cost estimation dict
     """
     if flavor not in FLAVOR_SPECS:
-        raise ValueError(f"Unknown flavor: {flavor}. Available: {list(FLAVOR_SPECS.keys())}")
+        msg = f"Unknown flavor: {flavor}. Available: {list(FLAVOR_SPECS.keys())}"
+        raise ValueError(msg)
 
     spec = FLAVOR_SPECS[flavor]
     usd_per_hour_obj = spec["usd_per_hour"]
@@ -168,144 +185,109 @@ date -u +"%Y-%m-%d %H:%M:%S UTC"
 """
 
 
-def launch_hf_job(
-    *,
-    model: str,
-    dataset: str,
-    flavor: str = "a10g-small",
-    timeout: str = "90m",
-    name: str | None = None,
-    confirm: bool = False,
-    push_repo: str | None = None,
-    sft_steps: int = 100,
-    grpo_steps: int = 500,
-) -> dict[str, Any]:
+def launch_hf_job(options: LaunchOptions) -> dict[str, Any]:
     """
     Launch (or dry-run) an HF Jobs training run.
 
     Args:
-        model: Model identifier (e.g., "Qwen/Qwen2.5-Coder-7B-Instruct")
-        dataset: Dataset identifier (e.g., "iker592/factory-sft-v1")
-        flavor: GPU flavor
-        timeout: Timeout string (e.g., "90m")
-        name: Job name (auto-generated if None)
-        confirm: If False, dry-run only (default)
-        push_repo: HF repo to push adapter (private)
-        sft_steps: SFT training steps
-        grpo_steps: GRPO training steps
+        options: Launch configuration options
 
     Returns:
-        Launch result dict
-
-    Raises:
-        ValueError: If HF_TOKEN not set or invalid flavor
+        Job info dict (or dry-run summary if confirm=False)
     """
-    # Check HF_TOKEN
-    if not os.environ.get("HF_TOKEN"):
-        raise ValueError("HF_TOKEN environment variable not set")
-
-    # Validate flavor
-    if flavor not in FLAVOR_SPECS:
-        raise ValueError(f"Unknown flavor: {flavor}. Available: {list(FLAVOR_SPECS.keys())}")
-
     # Parse timeout
-    timeout_minutes = int(timeout.rstrip("mh"))
-    if timeout.endswith("h"):
-        timeout_minutes *= 60
+    if options.timeout.endswith("m"):
+        timeout_minutes = int(options.timeout[:-1])
+    elif options.timeout.endswith("h"):
+        timeout_minutes = int(options.timeout[:-1]) * 60
+    else:
+        timeout_minutes = 90
 
-    # Estimate cost
-    cost = estimate_cost(flavor, timeout_minutes)
+    # Cost estimate
+    cost = estimate_cost(options.flavor, timeout_minutes)
+
+    # Build scripts
+    training_script = build_training_script(
+        model=options.model,
+        dataset=options.dataset,
+        output_dir="/root/factory-training",
+        sft_steps=options.sft_steps,
+        grpo_steps=options.grpo_steps,
+    )
+    wrapper_script = build_wrapper_script(training_script, options.model)
 
     # Generate job name
-    if name is None:
+    if options.name is None:
         timestamp = int(time.time())
-        hash_part = hashlib.md5(f"{model}{dataset}{timestamp}".encode()).hexdigest()[:8]
-        name = f"factory-{flavor}-{hash_part}"
+        hash_input = f"{options.model}:{options.dataset}:{timestamp}"
+        hash_part = hashlib.md5(hash_input.encode()).hexdigest()[:8]
+        name = f"factory-{options.flavor}-{hash_part}"
+    else:
+        name = options.name
 
     print("\n" + "=" * 80)
     print("HF Jobs Launch Configuration")
     print("=" * 80)
-    print(f"Model:          {model}")
-    print(f"Dataset:        {dataset}")
-    print(f"Flavor:         {flavor} ({cost['gpu']} x{cost['gpu_count']})")
-    print(f"Timeout:        {timeout}")
-    print(f"Name:           {name}")
-    print(f"SFT steps:      {sft_steps}")
-    print(f"GRPO steps:     {grpo_steps}")
-    if push_repo:
-        print(f"Push adapter:   {push_repo} (private)")
+    print(f"Job name:       {name}")
+    print(f"Model:          {options.model}")
+    print(f"Dataset:        {options.dataset}")
+    print(f"Flavor:         {options.flavor} ({cost['gpu']} x{cost['gpu_count']})")
+    print(f"Timeout:        {options.timeout} ({timeout_minutes} minutes)")
+    print(f"SFT steps:      {options.sft_steps}")
+    print(f"GRPO steps:     {options.grpo_steps}")
+    if options.push_repo:
+        print(f"Push adapter:   {options.push_repo} (private)")
     print()
     print(f"Estimated cost: ${cost['estimated_cost_usd']:.4f} USD")
     print(f"  (${cost['usd_per_hour']:.2f}/hr x {cost['billable_minutes']} billable minutes)")
     print("=" * 80)
 
-    if not confirm:
+    if not options.confirm:
         print("\n⚠️  DRY RUN MODE (use --confirm to launch)")
         return {
             "status": "dry_run",
             "cost": cost,
-            "config": {
-                "model": model,
-                "dataset": dataset,
-                "flavor": flavor,
-                "name": name,
-            },
+            "name": name,
         }
 
-    print("\n🚀 Launching HF Jobs run...")
+    # Real launch with HF CLI
+    env = os.environ.copy()
+    if options.push_repo:
+        env["PUSH_REPO"] = options.push_repo
 
-    # Build training script
-    training_script = build_training_script(
-        model, dataset, sft_steps=sft_steps, grpo_steps=grpo_steps
-    )
-    wrapper = build_wrapper_script(training_script, model)
-
-    # Build HF Jobs command
-    image = "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime"
     cmd = [
         "hf",
         "jobs",
-        "run",
+        "create",
+        "--flavor",
+        options.flavor,
+        "--timeout",
+        options.timeout,
         "--name",
         name,
-        "--flavor",
-        flavor,
-        "--timeout",
-        timeout,
-        "--secrets",
-        "HF_TOKEN",
-        "--env",
-        "PYTHONUNBUFFERED=1",
-        "--env",
-        "HF_HUB_DISABLE_TELEMETRY=1",
-        "--env",
-        "TOKENIZERS_PARALLELISM=false",
+        "--script",
+        "-",  # Read from stdin
     ]
 
-    if push_repo:
-        cmd += ["--env", f"PUSH_REPO={push_repo}"]
-
-    cmd += ["--detach", "--quiet", image, "bash", "-c", wrapper]
-
-    # Launch
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        result = subprocess.run(
+            cmd,
+            input=wrapper_script,
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+
         if result.returncode == 0:
-            job_id = result.stdout.strip()
-            print(f"✅ Job launched: {job_id}")
-            print(f"   Track: hf jobs status {job_id}")
+            print(f"\n✅ Launched: {name}")
             return {
                 "status": "launched",
-                "job_id": job_id,
+                "name": name,
                 "cost": cost,
-                "config": {
-                    "model": model,
-                    "dataset": dataset,
-                    "flavor": flavor,
-                    "name": name,
-                },
             }
-        print(f"❌ Launch failed: {result.stderr}")
+
+        print(f"\n❌ Launch failed: {result.stderr}")
         return {
             "status": "failed",
             "error": result.stderr,
@@ -313,7 +295,7 @@ def launch_hf_job(
         }
 
     except Exception as e:
-        print(f"❌ Launch error: {e}")
+        print(f"\n❌ Error: {e}")
         return {
             "status": "error",
             "error": str(e),
