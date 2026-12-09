@@ -76,8 +76,8 @@ def eval_command(args: argparse.Namespace) -> int:
         return 1
 
     # Promotion threshold for checkpoint evaluation
-    PASS_RATE_THRESHOLD = 0.5
-    
+    pass_rate_threshold = 0.5
+
     try:
         results = evaluate_checkpoint(
             checkpoint_dir=checkpoint_dir,
@@ -85,7 +85,7 @@ def eval_command(args: argparse.Namespace) -> int:
             model_endpoint="http://localhost:8080/v1",
             model_name="default",
         )
-        return 0 if results.get("pass_rate", 0) > PASS_RATE_THRESHOLD else 1
+        return 0 if results.get("pass_rate", 0) > pass_rate_threshold else 1
     except Exception as e:
         print(f"❌ Error: {e}", file=sys.stderr)
         return 1
