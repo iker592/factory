@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { connection } from 'next/server';
 import { TICKETS_DATABASE_URL } from '@/lib/tickets/config';
 import { loadTickets } from '@/lib/tickets/load-tickets';
+import { NewTicketForm } from '@/components/new-ticket-form';
 
 const columns = ['Title', 'Repo', 'Type', 'Priority', 'Status', 'Source', 'PR', 'Created'];
 const linkClass = 'font-medium text-blue-800 underline';
@@ -21,13 +22,16 @@ export default async function TicketsPage(): Promise<JSX.Element> {
   const result = await loadTickets(process.env, fetch);
 
   return (
-    <>
+    <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-3xl font-semibold">Tickets</h1>
         <a href={TICKETS_DATABASE_URL} target="_blank" rel="noopener" className={linkClass}>
-          File a new ticket
+          Open in Notion
         </a>
       </div>
+
+      <NewTicketForm />
+
       {result.state === 'not_configured' && (
         <p>Tickets are not configured.
           {' '}Missing environment variables: {result.missing.map(name => <code key={name} className="mr-2">{name}</code>)}
@@ -63,6 +67,6 @@ export default async function TicketsPage(): Promise<JSX.Element> {
           </table>
         </div>
       ))}
-    </>
+    </div>
   );
 }
