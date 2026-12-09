@@ -103,7 +103,7 @@ class HFJobsConfig:
 
 FLAVOR_SPECS: dict[str, dict[str, Any]] = {
     "a10g-small": {"gpu": "A10G", "count": 1, "usd_per_hour": 1.00},
-    "rtx-pro-6000": {"gpu": "RTX Pro 6000", "count": 1, "usd_per_hour": 2.00},
-    "h200": {"gpu": "H200", "count": 1, "usd_per_hour": 4.00},
-    "2x h200": {"gpu": "H200", "count": 2, "usd_per_hour": 8.00},
+    "rtx-pro-6000": {"gpu": "RTX Pro 6000", "count": 1, "usd_per_hour": 2.75},
+    "h200": {"gpu": "H200", "count": 1, "usd_per_hour": 5.00},
+    "2x h200": {"gpu": "H200", "count": 2, "usd_per_hour": 10.00},
 }

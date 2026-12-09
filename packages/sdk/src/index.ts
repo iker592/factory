@@ -30,6 +30,8 @@ export type {
   NodeExecution,
   DagExecutionEvent,
 } from './dag-types.js';
+export { generateSampleBoardEvents } from './board-event-schema.js';
+export type { BoardEvent } from './board-event-schema.js';
 
 // Inference layer (W2)
 export { BotyRuntime } from './boty-runtime.js';
