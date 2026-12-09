@@ -51,3 +51,18 @@ export { RealNotionClient } from './notion-client.js';
 export { IntakeWorker } from './intake-worker.js';
 export type { NotionClient, NotionTicket, NotionUpdateRequest } from './notion-client.js';
 export type { IntakeWorkerConfig, IntakeResult, IntakeWorkerState } from './intake-worker.js';
+
+// Persistence
+export {
+  JsonlEventSink,
+  PostgresEventSink,
+  BlobTranscriptSink,
+  MultiEventSink,
+  EventWriter,
+  createEventSink,
+} from './persistence.js';
+export type { BoardEvent as PersistenceEvent, EventSink } from './persistence.js';
+
+// GitHub integration
+export { RealGitHubStatusReporter, postReviewerStatus } from './github-status.js';
+export type { CommitStatus, GitHubStatusReporter } from './github-status.js';
