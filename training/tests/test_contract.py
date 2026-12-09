@@ -20,7 +20,7 @@ def test_read_board_events_fixture() -> None:
         pytest.skip("Fixture not generated yet - run TS tests first")
 
     events = []
-    with open(fixture_path) as f:
+    with fixture_path.open() as f:
         for line in f:
             event = json.loads(line.strip())
             events.append(event)

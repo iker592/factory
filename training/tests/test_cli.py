@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,8 +18,6 @@ def test_build_dataset_command_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test build-dataset command."""
-    import argparse
-
     output_dir = tmp_dir / "output"
 
     args = argparse.Namespace(
@@ -67,8 +67,6 @@ def test_cli_no_command(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Test CLI with no command."""
-    import sys
-
     monkeypatch.setattr(sys, "argv", ["factory-train"])
 
     exit_code = main()

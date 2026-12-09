@@ -114,7 +114,7 @@ def main():
 if __name__ == "__main__":
     main()
 """
-    return script  # noqa: RET504
+    return script
 
 
 def build_wrapper_script(training_script: str, _model: str) -> str:
@@ -165,7 +165,7 @@ python3 /tmp/train.py
 echo "===== Training Complete ====="
 date -u +"%Y-%m-%d %H:%M:%S UTC"
 """
-    return wrapper  # noqa: RET504
+    return wrapper
 
 
 def launch_hf_job(

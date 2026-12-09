@@ -14,7 +14,7 @@ from training.dataset import (
     is_golden_run,
     load_run_logs,
 )
-from training.types import Message
+from training.types import Message, RunLog
 
 
 def test_load_run_logs(mock_runs_log: Path) -> None:
@@ -28,8 +28,6 @@ def test_load_run_logs(mock_runs_log: Path) -> None:
 
 def test_is_golden_run() -> None:
     """Test golden run detection."""
-    from training.types import RunLog
-
     golden: RunLog = {
         "taskId": "task1",
         "model": "gpt-4o-mini",
