@@ -31,24 +31,34 @@ def test_read_board_events_fixture() -> None:
     for event in events:
         assert "timestamp" in event
         assert "type" in event
+        assert "runId" in event
+        assert "seq" in event
         assert isinstance(event["timestamp"], (int, float))
+        assert isinstance(event["seq"], int)
         assert event["type"] in [
+            "run_start",
+            "run_done",
             "node_start",
             "node_complete",
             "node_failed",
             "dag_start",
             "dag_complete",
             "dag_failed",
+            "check_start",
+            "check_complete",
+            "check_failed",
+            "agent_message",
+            "model_call",
         ]
 
         # Node events should have nodeId
         if event["type"].startswith("node_"):
             assert "nodeId" in event
 
-    # Verify we have a complete DAG lifecycle
+    # Verify we have a complete run lifecycle
     types = [e["type"] for e in events]
-    assert "dag_start" in types
-    assert "dag_complete" in types or "dag_failed" in types
+    assert "run_start" in types
+    assert "run_done" in types
     assert "node_start" in types
     assert "node_complete" in types or "node_failed" in types
 

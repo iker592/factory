@@ -1,10 +1,15 @@
-{"timestamp":1796800511118,"type":"dag_start","data":{"totalNodes":4}}
-{"timestamp":1796800511218,"type":"node_start","nodeId":"b1","data":{"role":"builder","task":"Implement feature X"}}
-{"timestamp":1796800511318,"type":"node_complete","nodeId":"b1","data":{"attempts":1,"output":"Implementation complete"}}
-{"timestamp":1796800511418,"type":"node_start","nodeId":"b2","data":{"role":"builder","task":"Implement feature Y"}}
-{"timestamp":1796800511518,"type":"node_complete","nodeId":"b2","data":{"attempts":1,"output":"Implementation complete"}}
-{"timestamp":1796800511618,"type":"node_start","nodeId":"v1","data":{"role":"verifier","task":"Verify features"}}
-{"timestamp":1796800511718,"type":"node_complete","nodeId":"v1","data":{"attempts":1,"output":"All checks passed"}}
-{"timestamp":1796800511818,"type":"node_start","nodeId":"r1","data":{"role":"reviewer","task":"Review implementation"}}
-{"timestamp":1796800511918,"type":"node_complete","nodeId":"r1","data":{"attempts":1,"output":"LGTM"}}
-{"timestamp":1796800512018,"type":"dag_complete","data":{"totalNodes":4,"successfulNodes":4}}
+{"timestamp":1796845490232,"runId":"run-test-123","seq":0,"type":"run_start","data":{"totalNodes":4}}
+{"timestamp":1796845490332,"runId":"run-test-123","seq":1,"type":"node_start","nodeId":"b1","data":{"role":"builder","task":"Implement feature X"}}
+{"timestamp":1796845490382,"runId":"run-test-123","seq":2,"type":"model_call","nodeId":"b1","data":{"model":"Qwen/Qwen4-35B-A3B","promptTokens":100,"completionTokens":50,"totalTokens":150,"cachedTokens":0}}
+{"timestamp":1796845490432,"runId":"run-test-123","seq":3,"type":"node_complete","nodeId":"b1","data":{"attempts":1,"output":"Implementation complete"}}
+{"timestamp":1796845490532,"runId":"run-test-123","seq":4,"type":"node_start","nodeId":"b2","data":{"role":"builder","task":"Implement feature Y"}}
+{"timestamp":1796845490582,"runId":"run-test-123","seq":5,"type":"model_call","nodeId":"b2","data":{"model":"Qwen/Qwen4-35B-A3B","promptTokens":120,"completionTokens":60,"totalTokens":180,"cachedTokens":50}}
+{"timestamp":1796845490632,"runId":"run-test-123","seq":6,"type":"node_complete","nodeId":"b2","data":{"attempts":1,"output":"Implementation complete"}}
+{"timestamp":1796845490732,"runId":"run-test-123","seq":7,"type":"node_start","nodeId":"v1","data":{"role":"verifier","task":"Verify features"}}
+{"timestamp":1796845490782,"runId":"run-test-123","seq":8,"type":"check_start","nodeId":"v1","data":{"checkName":"tests"}}
+{"timestamp":1796845490812,"runId":"run-test-123","seq":9,"type":"check_complete","nodeId":"v1","data":{"checkName":"tests","checkResult":true}}
+{"timestamp":1796845490832,"runId":"run-test-123","seq":10,"type":"node_complete","nodeId":"v1","data":{"attempts":1,"output":"All checks passed"}}
+{"timestamp":1796845490932,"runId":"run-test-123","seq":11,"type":"node_start","nodeId":"r1","data":{"role":"reviewer","task":"Review implementation"}}
+{"timestamp":1796845490982,"runId":"run-test-123","seq":12,"type":"model_call","nodeId":"r1","data":{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","promptTokens":200,"completionTokens":10,"totalTokens":210,"cachedTokens":150}}
+{"timestamp":1796845491032,"runId":"run-test-123","seq":13,"type":"node_complete","nodeId":"r1","data":{"attempts":1,"output":"LGTM"}}
+{"timestamp":1796845491132,"runId":"run-test-123","seq":14,"type":"run_done","data":{"totalNodes":4,"successfulNodes":4}}

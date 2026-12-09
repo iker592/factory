@@ -13,7 +13,13 @@ describe('Board Event Schema', () => {
     for (const event of events) {
       expect(event.timestamp).toBeTypeOf('number');
       expect(event.type).toBeTypeOf('string');
-      expect(['node_start', 'node_complete', 'node_failed', 'dag_start', 'dag_complete', 'dag_failed']).toContain(event.type);
+      expect([
+        'run_start', 'run_done',
+        'node_start', 'node_complete', 'node_failed',
+        'dag_start', 'dag_complete', 'dag_failed',
+        'check_start', 'check_complete', 'check_failed',
+        'agent_message', 'model_call'
+      ]).toContain(event.type);
     }
     
     // Write fixture for Python tests
