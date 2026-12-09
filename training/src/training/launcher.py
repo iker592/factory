@@ -114,10 +114,10 @@ def main():
 if __name__ == "__main__":
     main()
 """
-    return script
+    return script  # noqa: RET504
 
 
-def build_wrapper_script(training_script: str, model: str) -> str:
+def build_wrapper_script(training_script: str, _model: str) -> str:
     """Build the wrapper script that sets up the environment and runs training."""
     # Encode training script as base64 to avoid shell quoting issues
     script_b64 = base64.b64encode(training_script.encode()).decode("ascii")
@@ -165,7 +165,7 @@ python3 /tmp/train.py
 echo "===== Training Complete ====="
 date -u +"%Y-%m-%d %H:%M:%S UTC"
 """
-    return wrapper
+    return wrapper  # noqa: RET504
 
 
 def launch_hf_job(

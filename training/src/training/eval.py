@@ -74,10 +74,10 @@ def evaluate_checkpoint(
         for task_file in task_files:
             result = run_fixture_task(
                 task_path=task_file,
-                repo_path=repo_path,
-                model_endpoint=model_endpoint,
-                model_name=model_name,
-                adapter_path=adapter_path,
+                _repo_path=repo_path,
+                _model_endpoint=model_endpoint,
+                _model_name=model_name,
+                _adapter_path=adapter_path,
             )
             results.append(result)
 
