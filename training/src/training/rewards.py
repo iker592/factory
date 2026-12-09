@@ -1,11 +1,14 @@
-"""Check-based reward function: run repo checks (typecheck, lint, tests) on proposed patches."""
+"""Reward computation for GRPO training."""
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from training.types import RewardResult
 
@@ -261,7 +264,9 @@ def batch_reward_function(
     """
     rewards = []
 
-    for completion, repo_path, target_file in zip(completions, repo_paths, target_files, strict=True):
+    for completion, repo_path, target_file in zip(
+        completions, repo_paths, target_files, strict=True
+    ):
         try:
             result = run_checks_on_patch(repo_path, completion, target_file)
             rewards.append(result.total_score)
