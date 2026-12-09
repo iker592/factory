@@ -1,0 +1,101 @@
+name: Deploy to GCP
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Skip if GCP vars not configured yet
+# This allows the workflow to exist without failing before GCP setup is complete
+env:
+  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  GCP_REGION: us-east1
+  ARTIFACT_REGISTRY: us-east1-docker.pkg.dev
+
+jobs:
+  check-gcp-configured:
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        run: |
+          if [ -n "${{ vars.GCP_PROJECT_ID }}" ] && [ -n "${{ vars.WIF_PROVIDER }}" ] && [ -n "${{ vars.WIF_SERVICE_ACCOUNT }}" ]; then
+            echo "configured=true" >> $GITHUB_OUTPUT
+          else
+            echo "configured=false" >> $GITHUB_OUTPUT
+            echo "⚠️ GCP deployment skipped: GCP_PROJECT_ID, WIF_PROVIDER, or WIF_SERVICE_ACCOUNT not configured"
+          fi
+
+  deploy:
+    needs: check-gcp-configured
+    if: needs.check-gcp-configured.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+      
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.ARTIFACT_REGISTRY }}
+      
+      - name: Build and push sandbox image
+        run: |
+          IMAGE="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/factory/sandbox:${{ github.sha }}"
+          docker build -f docker/sandbox.Dockerfile -t "${IMAGE}" .
+          docker push "${IMAGE}"
+          echo "SANDBOX_IMAGE=${IMAGE}" >> $GITHUB_ENV
+      
+      - name: Build and push runner image
+        run: |
+          IMAGE="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/factory/runner:${{ github.sha }}"
+          docker build -f docker/runner.Dockerfile -t "${IMAGE}" .
+          docker push "${IMAGE}"
+          echo "RUNNER_IMAGE=${IMAGE}" >> $GITHUB_ENV
+      
+      - name: Build and push UI image
+        run: |
+          IMAGE="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/factory/ui:${{ github.sha }}"
+          docker build -f docker/ui.Dockerfile -t "${IMAGE}" .
+          docker push "${IMAGE}"
+          echo "UI_IMAGE=${IMAGE}" >> $GITHUB_ENV
+      
+      - name: Deploy sandbox job
+        run: |
+          gcloud run jobs update factory-sandbox \
+            --region=${{ env.GCP_REGION }} \
+            --image="${{ env.SANDBOX_IMAGE }}" \
+            --max-retries=0
+      
+      - name: Deploy intake job
+        run: |
+          gcloud run jobs update factory-intake \
+            --region=${{ env.GCP_REGION }} \
+            --image="${{ env.RUNNER_IMAGE }}" \
+            --command=/intake-entrypoint.sh \
+            --max-retries=0
+      
+      - name: Deploy run-ticket job
+        run: |
+          gcloud run jobs update factory-run-ticket \
+            --region=${{ env.GCP_REGION }} \
+            --image="${{ env.RUNNER_IMAGE }}" \
+            --command=/run-ticket-entrypoint.sh \
+            --max-retries=0
+      
+      - name: Deploy UI service
+        run: |
+          gcloud run services update factory-ui \
+            --region=${{ env.GCP_REGION }} \
+            --image="${{ env.UI_IMAGE }}"

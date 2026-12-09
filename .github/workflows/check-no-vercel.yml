@@ -1,0 +1,46 @@
+name: Check No Vercel/Neon Imports
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: ['**']
+
+jobs:
+  check-imports:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Check for Vercel imports
+        run: |
+          if grep -r "from ['\"]@vercel\|require(['\"]@vercel\|import.*@vercel" \
+              --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" \
+              --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.next \
+              packages/ apps/ docker/ 2>/dev/null; then
+            echo "❌ Found @vercel imports"
+            exit 1
+          fi
+          echo "✅ No @vercel imports found"
+      
+      - name: Check for Neon imports
+        run: |
+          if grep -r "from ['\"]@neondatabase\|require(['\"]@neondatabase\|import.*@neondatabase\|from ['\"]@neon\|require(['\"]@neon" \
+              --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" \
+              --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.next \
+              packages/ apps/ docker/ 2>/dev/null; then
+            echo "❌ Found Neon imports"
+            exit 1
+          fi
+          echo "✅ No Neon imports found"
+      
+      - name: Check for Vercel/Neon in package.json
+        run: |
+          if grep -r "@vercel\|@neondatabase\|@neon" \
+              --include="package.json" \
+              --exclude-dir=node_modules \
+              packages/ apps/ 2>/dev/null | grep -v "@vercel/analytics" | grep -v "// allowed"; then
+            echo "❌ Found Vercel/Neon in package.json dependencies"
+            exit 1
+          fi
+          echo "✅ No Vercel/Neon dependencies found"
