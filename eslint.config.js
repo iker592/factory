@@ -11,13 +11,6 @@ export default [
       parserOptions: {
         project: './tsconfig.json',
       },
-      globals: {
-        console: 'readonly',
-        process: 'readonly',
-        Buffer: 'readonly',
-        __dirname: 'readonly',
-        __filename: 'readonly',
-      },
     },
     plugins: {
       '@typescript-eslint': tseslint,
@@ -28,6 +21,7 @@ export default [
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
       '@typescript-eslint/explicit-function-return-type': 'error',
       '@typescript-eslint/no-explicit-any': 'error',
+      'no-undef': 'off', // TypeScript handles this
     },
   },
   {
