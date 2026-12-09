@@ -41,9 +41,9 @@ def build_dataset_command(args: argparse.Namespace) -> int:
 
 def launch_command(args: argparse.Namespace) -> int:
     """Launch HF Jobs training run."""
-    from training.launcher import launch_hf_job  # noqa: PLC0415
+    from training.launcher import LaunchOptions, launch_hf_job  # noqa: PLC0415
 
-    result = launch_hf_job(
+    options = LaunchOptions(
         model=args.model,
         dataset=args.dataset,
         flavor=args.flavor,
@@ -54,6 +54,7 @@ def launch_command(args: argparse.Namespace) -> int:
         sft_steps=args.sft_steps,
         grpo_steps=args.grpo_steps,
     )
+    result = launch_hf_job(options)
 
     if result["status"] == "launched" or result["status"] == "dry_run":
         return 0
