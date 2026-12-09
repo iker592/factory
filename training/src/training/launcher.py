@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import subprocess
+import time
 from typing import Any
 
 from training.types import FLAVOR_SPECS
@@ -114,7 +116,6 @@ def main():
 if __name__ == "__main__":
     main()
 """
-    return script
 
 
 def build_wrapper_script(training_script: str, _model: str) -> str:
@@ -165,7 +166,6 @@ python3 /tmp/train.py
 echo "===== Training Complete ====="
 date -u +"%Y-%m-%d %H:%M:%S UTC"
 """
-    return wrapper
 
 
 def launch_hf_job(
@@ -239,7 +239,7 @@ def launch_hf_job(
         print(f"Push adapter:   {push_repo} (private)")
     print()
     print(f"Estimated cost: ${cost['estimated_cost_usd']:.4f} USD")
-    print(f"  (${cost['usd_per_hour']:.2f}/hr × {cost['billable_minutes']} billable minutes)")
+    print(f"  (${cost['usd_per_hour']:.2f}/hr x {cost['billable_minutes']} billable minutes)")
     print("=" * 80)
 
     if not confirm:

@@ -61,7 +61,7 @@ def test_sandbox_executor_run_command(mock_repo: Path) -> None:
     executor = SandboxExecutor(mock_repo)
 
     # Test successful command
-    exit_code, stdout, stderr = executor.run_command("echo 'hello'")
+    exit_code, stdout, _stderr = executor.run_command("echo 'hello'")
     assert exit_code == 0
     assert "hello" in stdout
 
