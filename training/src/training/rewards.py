@@ -147,7 +147,7 @@ class SandboxExecutor:
 def compute_shaped_reward(
     typecheck_passed: bool,
     lint_passed: bool,
-    tests_passed: bool,
+    _tests_passed: bool,
     test_pass_fraction: float,
     code_length: int,
 ) -> float:
@@ -200,8 +200,6 @@ def run_checks_on_patch(
         tmp_repo = Path(tmpdir) / "repo"
 
         # Copy repo to temp (simple approach; could use git worktree)
-        import shutil
-
         shutil.copytree(repo_path, tmp_repo, symlinks=True)
 
         # Apply patch to target file
@@ -263,7 +261,7 @@ def batch_reward_function(
     """
     rewards = []
 
-    for completion, repo_path, target_file in zip(completions, repo_paths, target_files):
+    for completion, repo_path, target_file in zip(completions, repo_paths, target_files, strict=True):
         try:
             result = run_checks_on_patch(repo_path, completion, target_file)
             rewards.append(result.total_score)
