@@ -169,6 +169,7 @@ date -u +"%Y-%m-%d %H:%M:%S UTC"
 
 
 def launch_hf_job(
+    *,
     model: str,
     dataset: str,
     flavor: str = "a10g-small",

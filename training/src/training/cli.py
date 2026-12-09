@@ -75,16 +75,14 @@ def eval_command(args: argparse.Namespace) -> int:
         print(f"Error: fixtures not found: {fixtures_dir}", file=sys.stderr)
         return 1
 
-    output_dir = Path(args.output) if args.output else None
-
     try:
         results = evaluate_checkpoint(
             checkpoint_dir=checkpoint_dir,
             fixtures_dir=fixtures_dir,
-            baseline=args.baseline,
-            output_dir=output_dir,
+            model_endpoint="http://localhost:8080/v1",
+            model_name="default",
         )
-        return 0 if results.get("promote", False) else 1
+        return 0 if results.get("pass_rate", 0) > 0.5 else 1
     except Exception as e:
         print(f"❌ Error: {e}", file=sys.stderr)
         return 1
