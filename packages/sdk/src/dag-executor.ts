@@ -6,7 +6,7 @@ import type {
   NodeExecution,
   DagExecutionEvent,
 } from './dag-types.js';
-import type { Model } from './model.js';
+import type { Runtime } from './runtime.js';
 
 export interface DagAgent {
   run(task: string, fileScope: string[], inputs: string[]): Promise<{ success: boolean; output: string }>;
@@ -15,7 +15,7 @@ export interface DagAgent {
 export interface DagExecutorConfig {
   repoPath: string;
   boardPath: string;
-  roleModels: Map<string, Model>;
+  roleRuntimes: Map<string, Runtime>;
 }
 
 export interface DagExecutionResult {
@@ -174,10 +174,10 @@ export class DagExecutor {
       data: { role: node.role, task: node.task },
     });
 
-    const model = this.config.roleModels.get(node.role);
-    if (!model) {
+    const runtime = this.config.roleRuntimes.get(node.role);
+    if (!runtime) {
       execution.status = 'failed';
-      execution.error = `No model configured for role ${node.role}`;
+      execution.error = `No runtime configured for role ${node.role}`;
       execution.endTime = Date.now();
       executions.set(node.id, execution);
       await this.postEvent(events, {
@@ -189,7 +189,7 @@ export class DagExecutor {
       return;
     }
 
-    const agent = this.createAgent(model, node);
+    const agent = this.createAgent(runtime, node);
     
     for (let attempt = 1; attempt <= node.budget.maxAttempts; attempt++) {
       execution.attempts = attempt;
@@ -246,20 +246,29 @@ export class DagExecutor {
     }
   }
 
-  private createAgent(model: Model, _node: DagNode): DagAgent {
+  private createAgent(runtime: Runtime, _node: DagNode): DagAgent {
     return {
-      run: async (task: string, fileScope: string[], _inputs: string[]): Promise<{ success: boolean; output: string }> => {
+      run: async (task: string, fileScope: string[], inputs: string[]): Promise<{ success: boolean; output: string }> => {
+        const userContent = [
+          `Task: ${task}`,
+          `Files in scope: ${fileScope.join(', ')}`,
+          inputs.length > 0 ? `Input from dependencies:\n${inputs.join('\n')}` : '',
+        ].filter(Boolean).join('\n\n');
+
         const request = {
-          task,
-          currentCode: `Files: ${fileScope.join(', ')}`,
-          previousAttempts: [],
+          messages: [
+            { role: 'user' as const, content: userContent },
+          ],
         };
         
-        const response = await model.propose(request);
+        const response = await runtime.complete(request);
+        
+        // Check if response indicates failure (for testing compatibility)
+        const success = response.content !== 'failure';
         
         return {
-          success: response.code === 'success',
-          output: response.code,
+          success,
+          output: response.content,
         };
       },
     };

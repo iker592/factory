@@ -1,36 +1,51 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { DagExecutor } from '../packages/sdk/src/dag-executor.js';
 import type { DagSpec, DagNode } from '../packages/sdk/src/dag-types.js';
-import type { Model, ModelRequest, ModelResponse } from '../packages/sdk/src/index.js';
+import type { Runtime, CompletionRequest, CompletionResponse } from '../packages/sdk/src/runtime.js';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { randomBytes } from 'crypto';
 
-class FakeDagModel implements Model {
+class FakeDagRuntime implements Runtime {
   private shouldSucceed: Map<string, boolean>;
   private executionOrder: string[];
+  private name: string;
 
-  constructor(shouldSucceed: Map<string, boolean>, executionOrder: string[]) {
+  constructor(name: string, shouldSucceed: Map<string, boolean>, executionOrder: string[]) {
+    this.name = name;
     this.shouldSucceed = shouldSucceed;
     this.executionOrder = executionOrder;
   }
 
   getName(): string {
-    return 'fake-dag-model';
+    return this.name;
   }
 
-  propose(request: ModelRequest): Promise<ModelResponse> {
-    const taskMatch = request.task.match(/Task for (\w+)/);
+  getModel(): string {
+    return `${this.name}-model`;
+  }
+
+  async complete(request: CompletionRequest): Promise<CompletionResponse> {
+    const taskMatch = request.messages[0]?.content.match(/Task: Task for (\w+)/);
     const nodeId = taskMatch?.[1] ?? 'unknown';
     
     this.executionOrder.push(nodeId);
     
     const shouldSucceed = this.shouldSucceed.get(nodeId) ?? true;
     
-    return Promise.resolve({
-      code: shouldSucceed ? 'success' : 'failure',
-    });
+    return {
+      content: shouldSucceed ? 'success' : 'failure',
+      usage: {
+        promptTokens: 10,
+        completionTokens: 5,
+        totalTokens: 15,
+      },
+    };
+  }
+
+  async streamComplete(_request: CompletionRequest, _onEvent: (event: { type: string; timestamp: number; data: unknown }) => void): Promise<CompletionResponse> {
+    return this.complete(_request);
   }
 }
 
@@ -67,8 +82,8 @@ describe('DagExecutor', () => {
         ['v1', true],
         ['r1', true],
       ]);
-      const model = new FakeDagModel(successes, executionOrder);
-      const roleModels = new Map([
+      const model = new FakeDagRuntime("fake-runtime", successes, executionOrder);
+      const roleRuntimes = new Map([
         ['builder', model],
         ['verifier', model],
         ['reviewer', model],
@@ -91,7 +106,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       const result = await executor.execute(dag);
@@ -109,8 +124,8 @@ describe('DagExecutor', () => {
         ['v2', true],
         ['r1', true],
       ]);
-      const model = new FakeDagModel(successes, executionOrder);
-      const roleModels = new Map([
+      const model = new FakeDagRuntime("fake-runtime", successes, executionOrder);
+      const roleRuntimes = new Map([
         ['builder', model],
         ['verifier', model],
         ['reviewer', model],
@@ -137,7 +152,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       const result = await executor.execute(dag);
@@ -162,25 +177,36 @@ describe('DagExecutor', () => {
       const executionOrder: string[] = [];
       const startTimes = new Map<string, number>();
       
-      class TimedFakeModel implements Model {
-        constructor(private nodeId: string) {}
+      class TimedFakeRuntime implements Runtime {
+        constructor(private role: string) {}
         
         getName(): string {
-          return `timed-${this.nodeId}`;
+          return `timed-${this.role}`;
         }
         
-        async propose(_request: ModelRequest): Promise<ModelResponse> {
-          startTimes.set(this.nodeId, Date.now());
-          executionOrder.push(this.nodeId);
+        getModel(): string {
+          return `${this.role}-model`;
+        }
+        
+        async complete(_request: CompletionRequest): Promise<CompletionResponse> {
+          startTimes.set(this.role, Date.now());
+          executionOrder.push(this.role);
           await new Promise(resolve => setTimeout(resolve, 50));
-          return { code: 'success' };
+          return {
+            content: 'success',
+            usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          };
+        }
+        
+        async streamComplete(request: CompletionRequest, _onEvent: (event: { type: string; timestamp: number; data: unknown }) => void): Promise<CompletionResponse> {
+          return this.complete(request);
         }
       }
 
-      const roleModels = new Map([
-        ['builder', new TimedFakeModel('any')],
-        ['verifier', new TimedFakeModel('any')],
-        ['reviewer', new TimedFakeModel('any')],
+      const roleRuntimes = new Map([
+        ['builder', new TimedFakeRuntime('any')],
+        ['verifier', new TimedFakeRuntime('any')],
+        ['reviewer', new TimedFakeRuntime('any')],
       ]);
 
       const dag: DagSpec = {
@@ -204,7 +230,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       const result = await executor.execute(dag);
@@ -222,14 +248,18 @@ describe('DagExecutor', () => {
       let maxConcurrent = 0;
       let currentConcurrent = 0;
 
-      class ConcurrencyTrackingModel implements Model {
-        constructor(private nodeId: string) {}
+      class ConcurrencyTrackingRuntime implements Runtime {
+        constructor(private role: string) {}
         
         getName(): string {
-          return `concurrent-${this.nodeId}`;
+          return `concurrent-${this.role}`;
         }
         
-        async propose(_request: ModelRequest): Promise<ModelResponse> {
+        getModel(): string {
+          return `${this.role}-model`;
+        }
+        
+        async complete(_request: CompletionRequest): Promise<CompletionResponse> {
           currentConcurrent++;
           maxConcurrent = Math.max(maxConcurrent, currentConcurrent);
           concurrent.set(Date.now(), currentConcurrent);
@@ -237,14 +267,21 @@ describe('DagExecutor', () => {
           await new Promise(resolve => setTimeout(resolve, 100));
           
           currentConcurrent--;
-          return { code: 'success' };
+          return {
+            content: 'success',
+            usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          };
+        }
+        
+        async streamComplete(request: CompletionRequest, _onEvent: (event: { type: string; timestamp: number; data: unknown }) => void): Promise<CompletionResponse> {
+          return this.complete(request);
         }
       }
 
-      const roleModels = new Map([
-        ['builder', new ConcurrencyTrackingModel('any')],
-        ['verifier', new ConcurrencyTrackingModel('any')],
-        ['reviewer', new ConcurrencyTrackingModel('any')],
+      const roleRuntimes = new Map([
+        ['builder', new ConcurrencyTrackingRuntime('any')],
+        ['verifier', new ConcurrencyTrackingRuntime('any')],
+        ['reviewer', new ConcurrencyTrackingRuntime('any')],
       ]);
 
       const dag: DagSpec = {
@@ -276,7 +313,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       await executor.execute(dag);
@@ -293,8 +330,8 @@ describe('DagExecutor', () => {
         ['v1', true],
         ['r1', true],
       ]);
-      const model = new FakeDagModel(successes, executionOrder);
-      const roleModels = new Map([
+      const model = new FakeDagRuntime("fake-runtime", successes, executionOrder);
+      const roleRuntimes = new Map([
         ['builder', model],
         ['verifier', model],
         ['reviewer', model],
@@ -317,7 +354,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       const result = await executor.execute(dag);
@@ -337,8 +374,8 @@ describe('DagExecutor', () => {
         ['v2', true],
         ['r1', true],
       ]);
-      const model = new FakeDagModel(successes, executionOrder);
-      const roleModels = new Map([
+      const model = new FakeDagRuntime("fake-runtime", successes, executionOrder);
+      const roleRuntimes = new Map([
         ['builder', model],
         ['verifier', model],
         ['reviewer', model],
@@ -365,7 +402,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       const result = await executor.execute(dag);
@@ -388,8 +425,8 @@ describe('DagExecutor', () => {
         ['v1', true],
         ['r1', true],
       ]);
-      const model = new FakeDagModel(successes, executionOrder);
-      const roleModels = new Map([
+      const model = new FakeDagRuntime("fake-runtime", successes, executionOrder);
+      const roleRuntimes = new Map([
         ['builder', model],
         ['verifier', model],
         ['reviewer', model],
@@ -412,7 +449,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       await executor.execute(dag);
@@ -431,8 +468,8 @@ describe('DagExecutor', () => {
         ['v1', true],
         ['r1', true],
       ]);
-      const model = new FakeDagModel(successes, executionOrder);
-      const roleModels = new Map([
+      const model = new FakeDagRuntime("fake-runtime", successes, executionOrder);
+      const roleRuntimes = new Map([
         ['builder', model],
         ['verifier', model],
         ['reviewer', model],
@@ -455,7 +492,7 @@ describe('DagExecutor', () => {
       const executor = new DagExecutor({
         repoPath: testDir,
         boardPath,
-        roleModels,
+        roleRuntimes,
       });
 
       await executor.execute(dag);
