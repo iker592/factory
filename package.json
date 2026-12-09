@@ -3,14 +3,15 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --build",
-    "lint": "eslint ."
+    "typecheck": "tsc --build && npm run typecheck -w @factory/ui",
+    "lint": "eslint . && npm run lint -w @factory/ui"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
