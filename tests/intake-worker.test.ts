@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { IntakeWorker } from '../packages/sdk/src/intake-worker.js';
 import type { NotionClient, NotionTicket, NotionUpdateRequest } from '../packages/sdk/src/notion-client.js';
+import type { IntakeResult } from '../packages/sdk/src/intake-worker.js';
 
 class FakeNotionClient implements NotionClient {
   private tickets: Map<string, NotionTicket> = new Map();
@@ -10,13 +11,15 @@ class FakeNotionClient implements NotionClient {
     this.tickets.set(ticket.id, ticket);
   }
 
-  async queryNewTickets(): Promise<NotionTicket[]> {
-    return Array.from(this.tickets.values())
-      .filter(t => t.status === 'New')
-      .filter(t => !t.title.startsWith('Example:'));
+  queryNewTickets(): Promise<NotionTicket[]> {
+    return Promise.resolve(
+      Array.from(this.tickets.values())
+        .filter(t => t.status === 'New')
+        .filter(t => !t.title.startsWith('Example:'))
+    );
   }
 
-  async updateTicket(ticketId: string, update: NotionUpdateRequest): Promise<void> {
+  updateTicket(ticketId: string, update: NotionUpdateRequest): Promise<void> {
     const ticket = this.tickets.get(ticketId);
     if (!ticket) {
       throw new Error(`Ticket ${ticketId} not found`);
@@ -38,15 +41,16 @@ class FakeNotionClient implements NotionClient {
       this.updates.set(ticketId, []);
     }
     this.updates.get(ticketId)?.push(update);
+    
+    return Promise.resolve();
   }
 
-  async getTicket(ticketId: string): Promise<NotionTicket | null> {
-    return this.tickets.get(ticketId) ?? null;
+  getTicket(ticketId: string): Promise<NotionTicket | null> {
+    return Promise.resolve(this.tickets.get(ticketId) ?? null);
   }
 
   getUpdates(ticketId: string): NotionUpdateRequest[] {
-    const updates = this.updates.get(ticketId);
-    return updates ?? [];
+    return this.updates.get(ticketId) ?? [];
   }
 }
 
@@ -57,7 +61,7 @@ describe('IntakeWorker', () => {
     fakeClient = new FakeNotionClient();
   });
 
-  it('should process a new ticket', async () => {
+  it('should process a new ticket', async (): Promise<void> => {
     const ticket: NotionTicket = {
       id: 'ticket-1',
       title: 'Implement feature X',
@@ -72,37 +76,43 @@ describe('IntakeWorker', () => {
 
     fakeClient.addTicket(ticket);
 
-    let handledTicket: NotionTicket | null = null;
+    const handledTickets: NotionTicket[] = [];
+
+    const handleTicket = (t: NotionTicket): Promise<IntakeResult> => {
+      handledTickets.push(t);
+      return Promise.resolve({
+        runId: 'run-123',
+        prUrl: 'https://github.com/owner/repo/pull/1',
+        status: 'pr_open',
+      });
+    };
 
     const worker = new IntakeWorker({
       notionClient: fakeClient,
-      onTicket: async (t) => {
-        handledTicket = t;
-        return {
-          runId: 'run-123',
-          prUrl: 'https://github.com/owner/repo/pull/1',
-          status: 'pr_open',
-        };
-      },
+      onTicket: handleTicket,
     });
 
     await worker.pollOnce();
 
-    expect(handledTicket).not.toBeNull();
-    expect(handledTicket?.id).toBe('ticket-1');
+    expect(handledTickets).toHaveLength(1);
+    expect(handledTickets[0]?.id).toBe('ticket-1');
 
     const updates = fakeClient.getUpdates('ticket-1');
     expect(updates.length).toBeGreaterThan(0);
     
     // Should have been marked as triaged
-    expect(updates.some(u => u.status === 'Triaged')).toBe(true);
+    const hasTriaged = updates.some((u: NotionUpdateRequest) => u.status === 'Triaged');
+    expect(hasTriaged).toBe(true);
     
     // Should have been updated with PR
-    expect(updates.some(u => u.status === 'PR open')).toBe(true);
-    expect(updates.some(u => u.pr === 'https://github.com/owner/repo/pull/1')).toBe(true);
+    const hasPrOpen = updates.some((u: NotionUpdateRequest) => u.status === 'PR open');
+    expect(hasPrOpen).toBe(true);
+    
+    const hasPrUrl = updates.some((u: NotionUpdateRequest) => u.pr === 'https://github.com/owner/repo/pull/1');
+    expect(hasPrUrl).toBe(true);
   });
 
-  it('should skip tickets starting with Example:', async () => {
+  it('should skip tickets starting with Example:', async (): Promise<void> => {
     const exampleTicket: NotionTicket = {
       id: 'ticket-example',
       title: 'Example: Sample ticket',
@@ -121,12 +131,12 @@ describe('IntakeWorker', () => {
 
     const worker = new IntakeWorker({
       notionClient: fakeClient,
-      onTicket: async () => {
+      onTicket: (_t: NotionTicket): Promise<IntakeResult> => {
         callCount++;
-        return {
+        return Promise.resolve({
           runId: 'run-123',
           status: 'in_progress',
-        };
+        });
       },
     });
 
@@ -135,7 +145,7 @@ describe('IntakeWorker', () => {
     expect(callCount).toBe(0);
   });
 
-  it('should be idempotent - not process same ticket twice', async () => {
+  it('should be idempotent - not process same ticket twice', async (): Promise<void> => {
     const ticket: NotionTicket = {
       id: 'ticket-2',
       title: 'Fix bug Y',
@@ -154,14 +164,14 @@ describe('IntakeWorker', () => {
 
     const worker = new IntakeWorker({
       notionClient: fakeClient,
-      onTicket: async () => {
+      onTicket: (_t: NotionTicket): Promise<IntakeResult> => {
         callCount++;
         // Reset to New to simulate a re-query
         ticket.status = 'New';
-        return {
+        return Promise.resolve({
           runId: 'run-456',
           status: 'in_progress',
-        };
+        });
       },
     });
 
@@ -173,7 +183,7 @@ describe('IntakeWorker', () => {
     expect(callCount).toBe(1);
   });
 
-  it('should mark ticket as rejected on error', async () => {
+  it('should mark ticket as rejected on error', async (): Promise<void> => {
     const ticket: NotionTicket = {
       id: 'ticket-3',
       title: 'Failing ticket',
@@ -190,18 +200,19 @@ describe('IntakeWorker', () => {
 
     const worker = new IntakeWorker({
       notionClient: fakeClient,
-      onTicket: async () => {
-        throw new Error('Processing failed');
+      onTicket: (_t: NotionTicket): Promise<IntakeResult> => {
+        return Promise.reject(new Error('Processing failed'));
       },
     });
 
     await worker.pollOnce();
 
     const updates = fakeClient.getUpdates('ticket-3');
-    expect(updates.some(u => u.status === 'Rejected')).toBe(true);
+    const hasRejected = updates.some((u: NotionUpdateRequest) => u.status === 'Rejected');
+    expect(hasRejected).toBe(true);
   });
 
-  it('should track processed tickets in state', async () => {
+  it('should track processed tickets in state', async (): Promise<void> => {
     const ticket: NotionTicket = {
       id: 'ticket-4',
       title: 'State test',
@@ -218,7 +229,7 @@ describe('IntakeWorker', () => {
 
     const worker = new IntakeWorker({
       notionClient: fakeClient,
-      onTicket: async () => ({
+      onTicket: (_t: NotionTicket): Promise<IntakeResult> => Promise.resolve({
         runId: 'run-789',
         status: 'merged',
       }),
@@ -234,7 +245,7 @@ describe('IntakeWorker', () => {
     expect(stateAfter.processedTickets.has('ticket-4')).toBe(true);
   });
 
-  it('should process multiple new tickets in one poll', async () => {
+  it('should process multiple new tickets in one poll', async (): Promise<void> => {
     const ticket1: NotionTicket = {
       id: 'ticket-5',
       title: 'First ticket',
@@ -266,12 +277,12 @@ describe('IntakeWorker', () => {
 
     const worker = new IntakeWorker({
       notionClient: fakeClient,
-      onTicket: async (t) => {
+      onTicket: (t: NotionTicket): Promise<IntakeResult> => {
         processed.push(t.id);
-        return {
+        return Promise.resolve({
           runId: `run-${t.id}`,
           status: 'in_progress',
-        };
+        });
       },
     });
 

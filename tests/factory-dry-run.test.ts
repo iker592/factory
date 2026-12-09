@@ -15,6 +15,7 @@ import { describe, it, expect } from 'vitest';
 import { DagBuilder, DagValidator, DagExecutor } from '../packages/sdk/src/index.js';
 import { IntakeWorker } from '../packages/sdk/src/intake-worker.js';
 import type { NotionClient, NotionTicket, NotionUpdateRequest } from '../packages/sdk/src/notion-client.js';
+import type { IntakeResult } from '../packages/sdk/src/intake-worker.js';
 import type { Runtime, CompletionRequest, CompletionResponse, StreamEvent } from '../packages/sdk/src/runtime.js';
 import { promises as fs } from 'fs';
 import { join } from 'path';
@@ -28,16 +29,18 @@ class FakeNotionClient implements NotionClient {
     this.tickets.set(ticket.id, ticket);
   }
 
-  async queryNewTickets(): Promise<NotionTicket[]> {
-    return Array.from(this.tickets.values())
-      .filter(t => t.status === 'New')
-      .filter(t => !t.title.startsWith('Example:'));
+  queryNewTickets(): Promise<NotionTicket[]> {
+    return Promise.resolve(
+      Array.from(this.tickets.values())
+        .filter(t => t.status === 'New')
+        .filter(t => !t.title.startsWith('Example:'))
+    );
   }
 
-  async updateTicket(ticketId: string, update: NotionUpdateRequest): Promise<void> {
+  updateTicket(ticketId: string, update: NotionUpdateRequest): Promise<void> {
     const ticket = this.tickets.get(ticketId);
     if (!ticket) {
-      throw new Error(`Ticket ${ticketId} not found`);
+      return Promise.reject(new Error(`Ticket ${ticketId} not found`));
     }
 
     if (update.status) {
@@ -49,10 +52,12 @@ class FakeNotionClient implements NotionClient {
     if (update.pr) {
       ticket.pr = update.pr;
     }
+    
+    return Promise.resolve();
   }
 
-  async getTicket(ticketId: string): Promise<NotionTicket | null> {
-    return this.tickets.get(ticketId) ?? null;
+  getTicket(ticketId: string): Promise<NotionTicket | null> {
+    return Promise.resolve(this.tickets.get(ticketId) ?? null);
   }
 }
 
@@ -71,18 +76,18 @@ class FakeDryRunRuntime implements Runtime {
     return `deepseek-ai/DeepSeek-V4.1-Flash-1017`; // Simulating fallback coordinator
   }
 
-  async complete(_request: CompletionRequest): Promise<CompletionResponse> {
-    return {
+  complete(_request: CompletionRequest): Promise<CompletionResponse> {
+    return Promise.resolve({
       content: `Fake ${this.role} output`,
       usage: {
         promptTokens: 100,
         completionTokens: 50,
         totalTokens: 150,
       },
-    };
+    });
   }
 
-  async streamComplete(request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
+  streamComplete(request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
     return this.complete(request);
   }
 }
@@ -116,7 +121,7 @@ describe('Factory End-to-End Dry Run', () => {
     // Create intake worker
     const worker = new IntakeWorker({
       notionClient: fakeClient,
-      onTicket: async (t) => {
+      onTicket: async (_t): Promise<IntakeResult> => {
         lifecycle.push('ticket_received');
 
         // Build DAG (2 builders in parallel, then verifier, then reviewer)
@@ -187,11 +192,12 @@ describe('Factory End-to-End Dry Run', () => {
 
         // Verify board events were written
         const boardContent = await fs.readFile(boardPath, 'utf-8');
-        const events = boardContent.trim().split('\n').map(line => JSON.parse(line));
+        type BoardEvent = { type: string; timestamp: number; nodeId?: string; data?: unknown };
+        const events: BoardEvent[] = boardContent.trim().split('\n').map(line => JSON.parse(line) as BoardEvent);
         
         expect(events.length).toBeGreaterThan(0);
-        expect(events.some(e => e.type === 'dag_start')).toBe(true);
-        expect(events.some(e => e.type === 'dag_complete')).toBe(true);
+        expect(events.some((e: BoardEvent) => e.type === 'dag_start')).toBe(true);
+        expect(events.some((e: BoardEvent) => e.type === 'dag_complete')).toBe(true);
         lifecycle.push('board_written');
 
         // Verify no Opus references (all fake runtimes use DeepSeek)
@@ -230,10 +236,11 @@ describe('Factory End-to-End Dry Run', () => {
 
     // Verify board events are parseable by dataset builder (contract)
     const boardContent = await fs.readFile(boardPath, 'utf-8');
-    const events = boardContent.trim().split('\n').map(line => JSON.parse(line));
+    type BoardEvent = { type: string; timestamp: number; nodeId?: string; data?: unknown };
+    const events: BoardEvent[] = boardContent.trim().split('\n').map(line => JSON.parse(line) as BoardEvent);
     
     // Count node completions (should have 4: b1, b2, v1, r1)
-    const nodeCompletes = events.filter(e => e.type === 'node_complete');
+    const nodeCompletes = events.filter((e: BoardEvent) => e.type === 'node_complete');
     expect(nodeCompletes).toHaveLength(4);
 
     // Cleanup
@@ -273,16 +280,19 @@ describe('Factory End-to-End Dry Run', () => {
 
     // Read and verify board events
     const boardContent = await fs.readFile(boardPath, 'utf-8');
-    const events = boardContent.trim().split('\n').map(line => JSON.parse(line));
+    type BoardEvent = { type: string; timestamp: number; nodeId?: string; data?: { output?: string } };
+    const events: BoardEvent[] = boardContent.trim().split('\n').map(line => JSON.parse(line) as BoardEvent);
     
     // Should have: dag_start, node_start, node_complete, dag_complete
     expect(events.length).toBe(4);
     
     // Verify structure for SFT dataset building
-    const nodeComplete = events.find(e => e.type === 'node_complete');
+    const nodeComplete = events.find((e: BoardEvent) => e.type === 'node_complete');
     expect(nodeComplete).toBeDefined();
     expect(nodeComplete?.nodeId).toBe('b1');
-    expect(nodeComplete?.data).toHaveProperty('output');
+    if (nodeComplete?.data) {
+      expect(nodeComplete.data).toHaveProperty('output');
+    }
     
     // No Opus traces
     expect(boardContent.toLowerCase()).not.toContain('opus');

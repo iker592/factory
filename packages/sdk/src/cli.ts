@@ -3,7 +3,8 @@
  * Factory CLI - run dry-run tests and other commands
  */
 
-import { DagBuilder, DagValidator, DagExecutor, Runtime, CompletionRequest, CompletionResponse } from './index.js';
+import { DagBuilder, DagValidator, DagExecutor } from './index.js';
+import type { Runtime, CompletionRequest, CompletionResponse, StreamEvent } from './index.js';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -24,18 +25,18 @@ class FakeCLIRuntime implements Runtime {
     return `deepseek-ai/DeepSeek-V4.1-Flash-1017`;
   }
 
-  async complete(_request: CompletionRequest): Promise<CompletionResponse> {
-    return {
+  complete(_request: CompletionRequest): Promise<CompletionResponse> {
+    return Promise.resolve({
       content: `Fake ${this.role} output`,
       usage: {
         promptTokens: 100,
         completionTokens: 50,
         totalTokens: 150,
       },
-    };
+    });
   }
 
-  async streamComplete(request: CompletionRequest, _onEvent: (event: unknown) => void): Promise<CompletionResponse> {
+  streamComplete(request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
     return this.complete(request);
   }
 }
@@ -122,12 +123,13 @@ async function runDryRun(): Promise<void> {
   console.log('✓ DAG executed successfully\n');
 
   const boardContent = await fs.readFile(boardPath, 'utf-8');
-  const events = boardContent.trim().split('\n').map(line => JSON.parse(line));
+  type BoardEvent = { type: string; timestamp: number; nodeId?: string; data?: unknown };
+  const events: BoardEvent[] = boardContent.trim().split('\n').map(line => JSON.parse(line) as BoardEvent);
   
   console.log('Board Events:');
   console.log(`  Total events: ${events.length}`);
-  console.log(`  Node completions: ${events.filter(e => e.type === 'node_complete').length}`);
-  console.log(`  Node failures: ${events.filter(e => e.type === 'node_failed').length}`);
+  console.log(`  Node completions: ${events.filter((e: BoardEvent) => e.type === 'node_complete').length}`);
+  console.log(`  Node failures: ${events.filter((e: BoardEvent) => e.type === 'node_failed').length}`);
   
   const opusReferences = boardContent.toLowerCase().includes('opus');
   console.log(`  Opus references: ${opusReferences ? 'YES (FAIL)' : 'NO (PASS)'}\n`);

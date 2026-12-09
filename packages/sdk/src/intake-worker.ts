@@ -2,7 +2,7 @@
  * Notion intake worker - polls tickets and hands them to the coordinator
  */
 
-import type { NotionClient, NotionTicket } from './notion-client.js';
+import type { NotionClient, NotionTicket, NotionUpdateRequest } from './notion-client.js';
 
 export interface IntakeWorkerConfig {
   notionClient: NotionClient;
@@ -19,7 +19,7 @@ export interface IntakeResult {
 export interface IntakeWorkerState {
   isRunning: boolean;
   processedTickets: Set<string>;
-  currentTicket?: NotionTicket;
+  currentTicket?: NotionTicket | undefined;
 }
 
 /**
@@ -28,7 +28,7 @@ export interface IntakeWorkerState {
 export class IntakeWorker {
   private config: IntakeWorkerConfig;
   private state: IntakeWorkerState;
-  private pollInterval?: NodeJS.Timeout;
+  private pollInterval: ReturnType<typeof setInterval> | undefined = undefined;
 
   constructor(config: IntakeWorkerConfig) {
     this.config = config;
@@ -63,10 +63,10 @@ export class IntakeWorker {
    * Stop the intake worker
    */
   stop(): void {
-    if (this.pollInterval) {
+    if (this.pollInterval !== undefined) {
       clearInterval(this.pollInterval);
-      this.pollInterval = undefined;
     }
+    this.pollInterval = undefined;
     this.state.isRunning = false;
   }
 
@@ -112,10 +112,15 @@ export class IntakeWorker {
           'rejected': 'Rejected',
         };
         
-        await this.config.notionClient.updateTicket(ticket.id, {
-          status: statusMap[result.status],
-          pr: result.prUrl,
-        });
+        const updateRequest: NotionUpdateRequest = {};
+        const mappedStatus = statusMap[result.status];
+        if (mappedStatus !== undefined) {
+          updateRequest.status = mappedStatus;
+        }
+        if (result.prUrl !== undefined) {
+          updateRequest.pr = result.prUrl;
+        }
+        await this.config.notionClient.updateTicket(ticket.id, updateRequest);
       } catch (error) {
         console.error(`Failed to process ticket ${ticket.id}:`, error);
         
@@ -126,7 +131,7 @@ export class IntakeWorker {
           // Ignore update errors
         });
       } finally {
-        this.state.currentTicket = undefined;
+        delete this.state.currentTicket;
       }
     }
   }

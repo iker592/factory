@@ -17,7 +17,7 @@ describe('BotyRuntime', () => {
       });
 
       req.on('end', () => {
-        const request = JSON.parse(body) as { stream?: boolean };
+        const request = JSON.parse(body) as { stream?: boolean; messages?: unknown[] };
 
         // Check if streaming is requested
         if (request.stream === true) {
@@ -130,7 +130,7 @@ describe('BotyRuntime', () => {
     expect(response.content).toContain('world');
     
     // Check that we received token events
-    const tokenEvents = events.filter(e => e.type === 'token');
+    const tokenEvents = events.filter((e: { type: string }) => e.type === 'token');
     expect(tokenEvents.length).toBeGreaterThan(0);
     
     // Check that we received a usage event

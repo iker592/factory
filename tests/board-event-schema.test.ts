@@ -23,7 +23,8 @@ describe('Board Event Schema', () => {
     
     // Verify fixture is readable
     const content = await fs.readFile(fixturePath, 'utf-8');
-    const readEvents = content.trim().split('\n').map(line => JSON.parse(line));
+    type BoardEvent = { type: string; timestamp: number; nodeId?: string; data?: unknown };
+    const readEvents: BoardEvent[] = content.trim().split('\n').map(line => JSON.parse(line) as BoardEvent);
     expect(readEvents).toHaveLength(events.length);
   });
 });

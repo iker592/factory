@@ -26,7 +26,7 @@ class FakeDagRuntime implements Runtime {
     return `${this.name}-model`;
   }
 
-  async complete(request: CompletionRequest): Promise<CompletionResponse> {
+  complete(request: CompletionRequest): Promise<CompletionResponse> {
     const taskMatch = request.messages[0]?.content.match(/Task: Task for (\w+)/);
     const nodeId = taskMatch?.[1] ?? 'unknown';
     
@@ -34,17 +34,17 @@ class FakeDagRuntime implements Runtime {
     
     const shouldSucceed = this.shouldSucceed.get(nodeId) ?? true;
     
-    return {
+    return Promise.resolve({
       content: shouldSucceed ? 'success' : 'failure',
       usage: {
         promptTokens: 10,
         completionTokens: 5,
         totalTokens: 15,
       },
-    };
+    });
   }
 
-  async streamComplete(_request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
+  streamComplete(_request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
     return this.complete(_request);
   }
 }
@@ -198,7 +198,7 @@ describe('DagExecutor', () => {
           };
         }
         
-        async streamComplete(request: CompletionRequest, _onEvent: (event: { type: string; timestamp: number; data: unknown }) => void): Promise<CompletionResponse> {
+        async streamComplete(request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
           return this.complete(request);
         }
       }
@@ -273,7 +273,7 @@ describe('DagExecutor', () => {
           };
         }
         
-        async streamComplete(request: CompletionRequest, _onEvent: (event: { type: string; timestamp: number; data: unknown }) => void): Promise<CompletionResponse> {
+        async streamComplete(request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
           return this.complete(request);
         }
       }

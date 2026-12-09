@@ -64,7 +64,7 @@ export class RealNotionClient implements NotionClient {
   async queryNewTickets(): Promise<NotionTicket[]> {
     const url = `https://api.notion.com/v1/databases/${this.databaseId}/query`;
     
-    const response = await fetch(url, {
+    const response: Response = await fetch(url, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${this.token}`,
@@ -95,7 +95,7 @@ export class RealNotionClient implements NotionClient {
   async updateTicket(ticketId: string, update: NotionUpdateRequest): Promise<void> {
     const url = `https://api.notion.com/v1/pages/${ticketId}`;
     
-    const properties: Record<string, unknown> = {};
+    const properties: Record<string, { status?: { name: string }; rich_text?: Array<{ text: { content: string } }>; url?: string }> = {};
     
     if (update.status) {
       properties['Status'] = {
@@ -115,7 +115,7 @@ export class RealNotionClient implements NotionClient {
       };
     }
 
-    const response = await fetch(url, {
+    const response: Response = await fetch(url, {
       method: 'PATCH',
       headers: {
         'Authorization': `Bearer ${this.token}`,
@@ -133,7 +133,7 @@ export class RealNotionClient implements NotionClient {
   async getTicket(ticketId: string): Promise<NotionTicket | null> {
     const url = `https://api.notion.com/v1/pages/${ticketId}`;
     
-    const response = await fetch(url, {
+    const response: Response = await fetch(url, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${this.token}`,
@@ -155,7 +155,7 @@ export class RealNotionClient implements NotionClient {
   private parseTicket(page: { id: string; properties: Record<string, { title?: Array<{ plain_text: string }>; rich_text?: Array<{ plain_text: string }>; select?: { name: string }; status?: { name: string }; url?: string; created_time?: string }> }): NotionTicket {
     const props = page.properties;
     
-    return {
+    const ticket: NotionTicket = {
       id: page.id,
       title: props['Title']?.title?.[0]?.plain_text ?? '',
       repo: props['Repo']?.rich_text?.[0]?.plain_text ?? '',
@@ -164,9 +164,19 @@ export class RealNotionClient implements NotionClient {
       priority: (props['Priority']?.select?.name as NotionTicket['priority']) ?? 'P2',
       status: (props['Status']?.status?.name as NotionTicket['status']) ?? 'New',
       source: (props['Source']?.select?.name as NotionTicket['source']) ?? 'iker',
-      pr: props['PR']?.url ?? undefined,
-      runId: props['Run ID']?.rich_text?.[0]?.plain_text ?? undefined,
       created: props['Created']?.created_time ?? new Date().toISOString(),
     };
+
+    const prUrl = props['PR']?.url;
+    if (prUrl !== undefined) {
+      ticket.pr = prUrl;
+    }
+
+    const runIdText = props['Run ID']?.rich_text?.[0]?.plain_text;
+    if (runIdText !== undefined) {
+      ticket.runId = runIdText;
+    }
+
+    return ticket;
   }
 }
