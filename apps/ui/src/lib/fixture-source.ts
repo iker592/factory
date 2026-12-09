@@ -1,11 +1,12 @@
-import type { FactoryDataSource } from './data-source';
+import type { BoardEvent, DagSpec, StreamChunk } from '@factory/observability';
+import type { FactoryDataSource, RunSummary } from './data-source';
 import { fixtures } from './fixtures';
 
 export function createFixtureDataSource(now: () => number): FactoryDataSource {
   const liveStart = now();
   const runs = fixtures.map((fixture, index) => {
     const start = fixture.live ? liveStart : liveStart - (index + 1) * 86_400_000;
-    const timestamp = (offset: number) => new Date(start + offset).toISOString();
+    const timestamp = (offset: number): string => new Date(start + offset).toISOString();
     return {
       ...fixture,
       start,
@@ -32,8 +33,8 @@ export function createFixtureDataSource(now: () => number): FactoryDataSource {
   }
 
   return {
-    async listRuns() {
-      return runs.flatMap(run => {
+    listRuns(): Promise<RunSummary[]> {
+      const summaries = runs.flatMap<RunSummary>(run => {
         const events = visible(run, run.events, 0);
         const queued = events.find(event => event.kind === 'run.queued');
         const finished = events.findLast(event => event.kind === 'run.finished');
@@ -41,20 +42,22 @@ export function createFixtureDataSource(now: () => number): FactoryDataSource {
           id: run.id, title: queued.title, repo: queued.repo, status: finished?.status ?? 'running',
         }] : [];
       });
+      return Promise.resolve(summaries);
     },
-    async getRun(runId) {
+    getRun(runId): Promise<{ events: BoardEvent[]; dag: DagSpec | null } | null> {
       const run = runs.find(run => run.id === runId);
-      if (!run) return null;
+      if (!run) return Promise.resolve(null);
       const events = visible(run, run.events, 0);
-      return { events, dag: events.findLast(event => event.kind === 'dag.submitted')?.dag ?? null };
+      const dag = events.findLast(event => event.kind === 'dag.submitted')?.dag ?? null;
+      return Promise.resolve({ events, dag });
     },
-    async getNodeStream(runId, nodeId, afterSeq = 0) {
+    getNodeStream(runId, nodeId, afterSeq = 0): Promise<StreamChunk[]> {
       const run = runs.find(run => run.id === runId);
-      return run ? visible(run, run.streams.get(nodeId) ?? [], afterSeq) : [];
+      return Promise.resolve(run ? visible(run, run.streams.get(nodeId) ?? [], afterSeq) : []);
     },
-    async getBoardEvents(runId, afterSeq = 0) {
+    getBoardEvents(runId, afterSeq = 0): Promise<BoardEvent[]> {
       const run = runs.find(run => run.id === runId);
-      return run ? visible(run, run.events, afterSeq) : [];
+      return Promise.resolve(run ? visible(run, run.events, afterSeq) : []);
     },
   };
 }

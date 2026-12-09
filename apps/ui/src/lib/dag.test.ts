@@ -21,7 +21,7 @@ describe('nodeStatuses', () => {
   it('tracks the failed attempt, retry and final pass in sequence order', async () => {
     const source = createFixtureDataSource(() => 0);
     const events = await source.getBoardEvents('passing');
-    const through = (seq: number) => nodeStatuses(events.filter(event => event.seq <= seq).reverse());
+    const through = (seq: number): ReturnType<typeof nodeStatuses> => nodeStatuses(events.filter(event => event.seq <= seq).reverse());
     expect(through(2)['builder-api']).toEqual({ status: 'pending', attempts: 0 });
     expect(through(9)['builder-api']).toEqual({ status: 'failed', attempts: 1 });
     expect(through(10)['builder-api']).toEqual({ status: 'running', attempts: 2 });

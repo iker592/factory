@@ -7,7 +7,7 @@ export function usePoll<T extends { seq: number }>(
   endpoint: string,
   isFinished: (items: T[]) => boolean,
   onUpdate?: () => void,
-) {
+): { items: T[]; finished: boolean } {
   const [items, setItems] = useState(initial);
   const [runFinished, setRunFinished] = useState(false);
   const cursor = items.reduce((last, item) => Math.max(last, item.seq), 0);
@@ -18,7 +18,13 @@ export function usePoll<T extends { seq: number }>(
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
 
-    async function poll() {
+    function schedulePoll(): void {
+      timer = setTimeout(() => {
+        void poll();
+      }, 1500);
+    }
+
+    async function poll(): Promise<void> {
       try {
         const response = await fetch(`${endpoint}?after=${cursor}`, {
           signal: controller.signal,
@@ -39,11 +45,11 @@ export function usePoll<T extends { seq: number }>(
       } catch {
         // Retry transient failures on the next poll.
       }
-      if (!controller.signal.aborted) timer = setTimeout(poll, 1500);
+      if (!controller.signal.aborted) schedulePoll();
     }
 
-    timer = setTimeout(poll, 1500);
-    return () => {
+    schedulePoll();
+    return (): void => {
       clearTimeout(timer);
       controller.abort();
     };

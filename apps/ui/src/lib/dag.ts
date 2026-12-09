@@ -6,7 +6,14 @@ const columnGap = 28;
 const rowGap = 50;
 const padding = 16;
 
-export function layoutDag(dag: DagSpec) {
+interface DagLayout {
+  nodes: (DagSpec['nodes'][number] & { depth: number; x: number; y: number })[];
+  edges: (DagSpec['edges'][number] & { x1: number; y1: number; x2: number; y2: number })[];
+  width: number;
+  height: number;
+}
+
+export function layoutDag(dag: DagSpec): DagLayout {
   const depths = new Map(dag.nodes.map(node => [node.id, 0]));
   const incoming = new Map(dag.nodes.map(node => [node.id, 0]));
   const children = new Map(dag.nodes.map(node => [node.id, new Array<string>()]));

@@ -35,9 +35,9 @@ describe('W1 adapters', () => {
       { type: 'dag_failed', timestamp: start + 3, data: { totalNodes: 1, successfulNodes: 0 } },
     ]);
     expect(events).toEqual([
-      { runId, seq: 1, ts: '2026-12-09T12:00:00.001Z', kind: 'node.started', nodeId, attempt: 1 },
-      { runId, seq: 2, ts: '2026-12-09T12:00:00.002Z', kind: 'node.finished', nodeId, attempt: 2, status: 'failed' },
-      { runId, seq: 3, ts: '2026-12-09T12:00:00.003Z', kind: 'run.finished', status: 'failed' },
+      { runId, seq: 2, ts: '2026-12-09T12:00:00.001Z', kind: 'node.started', nodeId, attempt: 1 },
+      { runId, seq: 3, ts: '2026-12-09T12:00:00.002Z', kind: 'node.finished', nodeId, attempt: 2, status: 'failed' },
+      { runId, seq: 4, ts: '2026-12-09T12:00:00.003Z', kind: 'run.finished', status: 'failed' },
     ]);
     expect(computeRunMetrics(events, [])).toMatchObject({ passed: false, retries: 1, failureTypes: {} });
   });
@@ -47,7 +47,8 @@ describe('W1 adapters', () => {
       { type: 'node_complete', nodeId: 'verify', timestamp: start, data: { attempts: '2', output: 'OK' } },
       { type: 'dag_complete', timestamp: start + 1, data: { totalNodes: 1, successfulNodes: 1 } },
     ]);
-    expect(events[0]).toMatchObject({ kind: 'node.finished', status: 'passed', attempt: 1 });
+    expect(events[0]).toMatchObject({ seq: 1, kind: 'node.finished', status: 'passed', attempt: 1 });
+    expect(events.filter(({ seq }) => seq > 0)).toEqual(events);
     expect(computeRunMetrics(events, [])).toMatchObject({ passed: true, retries: 0 });
   });
 });
@@ -76,19 +77,20 @@ describe('W2 adapter', () => {
 
     const base = { runId, nodeId };
     expect(chunks).toEqual([
-      { ...base, seq: 0, ts: '2026-12-09T12:00:00.000Z', type: 'text', text: 'Checking' },
-      { ...base, seq: 2, ts: '2026-12-09T12:00:00.002Z', type: 'tool_call', name: 'test', input: '{"target":"unit"}' },
-      { ...base, seq: 3, ts: '2026-12-09T12:00:00.002Z', type: 'tool_result', name: 'check', output: 'One test failed', isError: true },
+      { ...base, seq: 1, ts: '2026-12-09T12:00:00.000Z', type: 'text', text: 'Checking' },
+      { ...base, seq: 3, ts: '2026-12-09T12:00:00.002Z', type: 'tool_call', name: 'test', input: '{"target":"unit"}' },
+      { ...base, seq: 4, ts: '2026-12-09T12:00:00.002Z', type: 'tool_result', name: 'check', output: 'One test failed', isError: true },
       {
-        ...base, seq: 4, ts: '2026-12-09T12:00:00.004Z', type: 'usage', model,
+        ...base, seq: 5, ts: '2026-12-09T12:00:00.004Z', type: 'usage', model,
         inputTokens: 100, cachedInputTokens: 60, outputTokens: 10, costUsd: 0.11,
       },
       {
-        ...base, seq: 5, ts: '2026-12-09T12:00:00.004Z', type: 'usage', model,
+        ...base, seq: 6, ts: '2026-12-09T12:00:00.004Z', type: 'usage', model,
         inputTokens: 20, cachedInputTokens: 0, outputTokens: 5, costUsd: 0.025,
       },
-      { ...base, seq: 6, ts: '2026-12-09T12:00:00.005Z', type: 'done', status: 'error', error: 'Check failed' },
+      { ...base, seq: 7, ts: '2026-12-09T12:00:00.005Z', type: 'done', status: 'error', error: 'Check failed' },
     ]);
+    expect(chunks.filter(({ seq }) => seq > 0)).toEqual(chunks);
     expect(priceUsd.mock.calls).toEqual([[model, usage], [model, uncached]]);
     const metrics = computeRunMetrics([], chunks);
     expect(metrics.cacheHitRate).toBe(0.5);

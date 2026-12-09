@@ -59,9 +59,9 @@ export function fromW1Dag(
 }
 
 export function fromW1BoardLines(runId: string, events: readonly W1DagExecutionEvent[]): BoardEvent[] {
-  return events.flatMap<BoardEvent>(({ timestamp, type, nodeId, data }, seq) => {
+  return events.flatMap<BoardEvent>(({ timestamp, type, nodeId, data }, index) => {
     if (type === 'dag_start') return [];
-    const base = { runId, seq, ts: new Date(timestamp).toISOString() };
+    const base = { runId, seq: index + 1, ts: new Date(timestamp).toISOString() };
 
     switch (type) {
       case 'dag_complete':
@@ -100,9 +100,9 @@ export function fromW2Transcript(
   model: string,
 ): StreamChunk[] {
   return [...entries].sort((a, b) => a.timestamp - b.timestamp)
-    .flatMap<StreamChunk>(({ agentId, timestamp, event: { type, data } }, seq) => {
+    .flatMap<StreamChunk>(({ agentId, timestamp, event: { type, data } }, index) => {
       if (!isRecord(data)) return [];
-      const base = { runId, nodeId: agentId, seq, ts: new Date(timestamp).toISOString() };
+      const base = { runId, nodeId: agentId, seq: index + 1, ts: new Date(timestamp).toISOString() };
 
       switch (type) {
         case 'token':

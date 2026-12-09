@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import { notFound } from 'next/navigation';
 import { connection } from 'next/server';
 import { Metrics } from '@/components/metrics';
@@ -5,7 +6,7 @@ import { RunBoard } from '@/components/run-board';
 import { getRunMetrics } from '@/lib/run-metrics';
 import { getDataSource } from '@/lib/source';
 
-export default async function RunPage({ params }: { params: Promise<{ runId: string }> }) {
+export default async function RunPage({ params }: { params: Promise<{ runId: string }> }): Promise<JSX.Element> {
   await connection();
   const { runId } = await params;
   const source = getDataSource();

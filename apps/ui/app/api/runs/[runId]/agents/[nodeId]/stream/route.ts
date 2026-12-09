@@ -4,7 +4,7 @@ import { getDataSource } from '@/lib/source';
 
 export async function GET(request: NextRequest, { params }: {
   params: Promise<{ runId: string; nodeId: string }>;
-}) {
+}): Promise<Response> {
   const { runId, nodeId } = await params;
   const after = Number(request.nextUrl.searchParams.get('after') ?? 0);
   if (!Number.isSafeInteger(after) || after < 0) {

@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import type { FactoryMetrics, RunMetrics } from '@factory/observability';
 
 const percent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 });
@@ -5,7 +6,7 @@ const usd = new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', maximumFractionDigits: 4,
 });
 
-export function Metrics({ metrics }: { metrics: FactoryMetrics | RunMetrics }) {
+export function Metrics({ metrics }: { metrics: FactoryMetrics | RunMetrics }): JSX.Element {
   const factory = 'passRate' in metrics;
   const failures = Object.entries(metrics.failureTypes).sort(([a], [b]) => a.localeCompare(b));
   const rows = [

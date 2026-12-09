@@ -45,6 +45,47 @@ it('queries the configured data source directly', async () => {
   expect(fetchFn.mock.calls).toEqual([[queryUrl, queryOptions]]);
 });
 
+it('follows the cursor when the first page contains only examples', async () => {
+  const fetchFn = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({
+      results: fixture.results.slice(0, 1),
+      has_more: true,
+      next_cursor: 'page-two',
+    }))
+    .mockResolvedValueOnce(Response.json({
+      results: fixture.results.slice(1),
+      has_more: false,
+      next_cursor: null,
+    }));
+
+  expect(await loadTickets(directEnv, fetchFn)).toEqual({
+    state: 'ok',
+    tickets: mapNotionRows(fixture),
+  });
+  expect(fetchFn.mock.calls).toEqual([
+    [queryUrl, queryOptions],
+    [queryUrl, {
+      ...queryOptions,
+      body: JSON.stringify({
+        sorts: [{ property: 'Created', direction: 'descending' }],
+        page_size: 100,
+        start_cursor: 'page-two',
+      }),
+    }],
+  ]);
+});
+
+it('stops querying after ten pages', async () => {
+  const fetchFn = vi.fn<typeof fetch>().mockImplementation((): Promise<Response> => Promise.resolve(Response.json({
+    results: [],
+    has_more: true,
+    next_cursor: 'another-page',
+  })));
+
+  expect(await loadTickets(directEnv, fetchFn)).toEqual({ state: 'ok', tickets: [] });
+  expect(fetchFn).toHaveBeenCalledTimes(10);
+});
+
 it('returns a sanitized error for a non-2xx response', async () => {
   const fetchFn = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ message: env.NOTION_TOKEN }, { status: 401 }));

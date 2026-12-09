@@ -8,6 +8,7 @@ type TicketsResult =
   | { state: 'error'; message: string };
 
 const NOTION_API = 'https://api.notion.com/v1';
+const MAX_QUERY_PAGES = 10;
 
 export async function loadTickets(env: TicketsEnv, fetchFn: typeof fetch): Promise<TicketsResult> {
   const error = { state: 'error', message: 'Could not load tickets from Notion.' } satisfies TicketsResult;
@@ -38,20 +39,34 @@ export async function loadTickets(env: TicketsEnv, fetchFn: typeof fetch): Promi
       dataSourceId = firstSource.id;
     }
 
-    const response = await fetchFn(`${NOTION_API}/data_sources/${encodeURIComponent(dataSourceId)}/query`, {
-      method: 'POST',
-      headers,
-      cache: 'no-store',
-      body: JSON.stringify({
-        sorts: [{ property: 'Created', direction: 'descending' }],
-        page_size: 100,
-      }),
-    });
-    if (!response.ok) return error;
+    const rows: unknown[] = [];
+    let cursor: string | undefined;
+    const queryUrl = `${NOTION_API}/data_sources/${encodeURIComponent(dataSourceId)}/query`;
 
-    const body: unknown = await response.json();
-    if (!isRecord(body) || !Array.isArray(body.results)) return error;
-    return { state: 'ok', tickets: mapNotionRows(body) };
+    for (let page = 0; page < MAX_QUERY_PAGES; page++) {
+      const response = await fetchFn(queryUrl, {
+        method: 'POST',
+        headers,
+        cache: 'no-store',
+        body: JSON.stringify({
+          sorts: [{ property: 'Created', direction: 'descending' }],
+          page_size: 100,
+          start_cursor: cursor,
+        }),
+      });
+      if (!response.ok) return error;
+
+      const body: unknown = await response.json();
+      if (!isRecord(body) || !Array.isArray(body.results)) return error;
+      const pageRows: readonly unknown[] = body.results;
+      rows.push(...pageRows);
+
+      if (body.has_more !== true) break;
+      if (typeof body.next_cursor !== 'string' || !body.next_cursor) return error;
+      cursor = body.next_cursor;
+    }
+
+    return { state: 'ok', tickets: mapNotionRows({ results: rows }) };
   } catch {
     return error;
   }

@@ -1,5 +1,6 @@
 'use client';
 
+import type { JSX } from 'react';
 import type { StreamChunk } from '@factory/observability';
 import { buildTranscript, isNodeDone } from '@/lib/transcript';
 import { usePoll } from './use-poll';
@@ -20,7 +21,7 @@ export function AgentStream({ endpoint, initial, runFinished }: {
   endpoint: string;
   initial: StreamChunk[];
   runFinished: boolean;
-}) {
+}): JSX.Element {
   const { items, finished } = usePoll(initial, endpoint, items => runFinished || isNodeDone(items));
   const entries = buildTranscript(items);
   return (

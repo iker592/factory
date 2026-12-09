@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import Link from 'next/link';
 import { connection } from 'next/server';
 import { aggregateMetrics } from '@factory/observability';
@@ -5,7 +6,7 @@ import { Metrics } from '@/components/metrics';
 import { getRunMetrics } from '@/lib/run-metrics';
 import { getDataSource } from '@/lib/source';
 
-export default async function Home() {
+export default async function Home(): Promise<JSX.Element> {
   await connection();
   const source = getDataSource();
   const summaries = await source.listRuns();

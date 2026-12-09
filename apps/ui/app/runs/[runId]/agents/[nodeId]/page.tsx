@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { connection } from 'next/server';
@@ -6,7 +7,7 @@ import { getDataSource } from '@/lib/source';
 
 export default async function AgentPage({ params }: {
   params: Promise<{ runId: string; nodeId: string }>;
-}) {
+}): Promise<JSX.Element> {
   await connection();
   const { runId, nodeId } = await params;
   const source = getDataSource();

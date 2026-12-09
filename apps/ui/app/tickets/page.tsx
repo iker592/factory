@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import { connection } from 'next/server';
 import { TICKETS_DATABASE_URL } from '@/lib/tickets/config';
 import { loadTickets } from '@/lib/tickets/load-tickets';
@@ -15,7 +16,7 @@ function webUrl(value: string | null): string | undefined {
   }
 }
 
-export default async function TicketsPage() {
+export default async function TicketsPage(): Promise<JSX.Element> {
   await connection();
   const result = await loadTickets(process.env, fetch);
 

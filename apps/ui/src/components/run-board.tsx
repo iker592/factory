@@ -1,5 +1,6 @@
 'use client';
 
+import type { JSX } from 'react';
 import type { BoardEvent, DagSpec } from '@factory/observability';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -15,7 +16,7 @@ const colors: Record<NodeStatus['status'], string> = {
   skipped: 'fill-amber-100 stroke-amber-600',
 };
 
-function Dag({ dag, events, runPath }: { dag: DagSpec; events: BoardEvent[]; runPath: string }) {
+function Dag({ dag, events, runPath }: { dag: DagSpec; events: BoardEvent[]; runPath: string }): JSX.Element {
   const { nodes, edges, width, height } = layoutDag(dag);
   const statuses = nodeStatuses(events);
 
@@ -64,7 +65,7 @@ function describe(event: BoardEvent): string {
   }
 }
 
-function isRunDone(events: BoardEvent[]) {
+function isRunDone(events: BoardEvent[]): boolean {
   return events.some(event => event.kind === 'run.finished');
 }
 
@@ -72,7 +73,7 @@ export function RunBoard({ runId, initial, initialDag }: {
   runId: string;
   initial: BoardEvent[];
   initialDag: DagSpec | null;
-}) {
+}): JSX.Element {
   const router = useRouter();
   const refresh = useCallback(() => router.refresh(), [router]);
   const id = encodeURIComponent(runId);
