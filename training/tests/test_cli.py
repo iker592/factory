@@ -15,7 +15,6 @@ def test_build_dataset_command_success(
     tmp_dir: Path,
     mock_runs_log: Path,
     mock_transcripts_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test build-dataset command."""
     output_dir = tmp_dir / "output"

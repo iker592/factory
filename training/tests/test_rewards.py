@@ -66,7 +66,7 @@ def test_sandbox_executor_run_command(mock_repo: Path) -> None:
     assert "hello" in stdout
 
     # Test failed command
-    exit_code, stdout, stderr = executor.run_command("false")
+    exit_code, stdout, _stderr = executor.run_command("false")
     assert exit_code != 0
 
     # Test timeout (should return 124)
