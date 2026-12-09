@@ -1,3 +1,4 @@
+// Legacy exports (milestone 1)
 export { Runner } from './runner.js';
 export { RunLogger } from './logger.js';
 export { OpenAIModel, createModelFromEnv } from './model.js';
@@ -11,13 +12,12 @@ export type {
   ModelResponse,
 } from './types.js';
 
-export { DagBuilder, createCoordinatorTools } from './coordinator.js';
-export type { CoordinatorTool } from './coordinator.js';
+// DAG and coordinator exports (W1)
+export { DagBuilder, createCoordinatorTools, Coordinator } from './coordinator.js';
+export type { CoordinatorTool, CoordinatorRun } from './coordinator.js';
 export { DagValidator } from './dag-validator.js';
 export { DagExecutor } from './dag-executor.js';
 export type { DagAgent, DagExecutorConfig, DagExecutionResult } from './dag-executor.js';
-export { createRoleModels, createCoordinatorModel } from './role-config.js';
-export type { RoleModelConfig } from './role-config.js';
 export type {
   NodeRole,
   NodeBudget,
@@ -30,3 +30,16 @@ export type {
   NodeExecution,
   DagExecutionEvent,
 } from './dag-types.js';
+
+// Inference layer (W2)
+export { BotyRuntime } from './boty-runtime.js';
+export { ClaudeCodeRuntime, ClaudeUsageLimitError } from './claude-runtime.js';
+export { RuntimeFactory } from './runtime-factory.js';
+export { StreamWriter, StreamReader } from './streaming.js';
+export { BudgetGuard, BudgetExceededError, estimateCost } from './usage.js';
+export { DEFAULT_ROLE_CONFIG, loadRoleConfig, getModelConfig, validateApiKeys } from './config.js';
+
+export type { Runtime, RuntimeMessage, CompletionRequest, CompletionResponse, StreamEvent } from './runtime.js';
+export type { SwarmRole, ModelConfig, RoleConfig } from './config.js';
+export type { UsageRecord } from './usage.js';
+export type { TranscriptEntry } from './streaming.js';
