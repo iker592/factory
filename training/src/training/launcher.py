@@ -53,7 +53,7 @@ def build_training_script(
     grpo_steps: int = 500,
 ) -> str:
     """Build the training script payload for HF Jobs."""
-    script = f"""#!/usr/bin/env python3
+    return f"""#!/usr/bin/env python3
 '''Factory training on HF Jobs: SFT warm start + GRPO.'''
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def build_wrapper_script(training_script: str, _model: str) -> str:
     # Encode training script as base64 to avoid shell quoting issues
     script_b64 = base64.b64encode(training_script.encode()).decode("ascii")
 
-    wrapper = f"""set -euo pipefail
+    return f"""set -euo pipefail
 export PYTHONUNBUFFERED=1
 export HF_HUB_DISABLE_TELEMETRY=1
 export TOKENIZERS_PARALLELISM=false
@@ -218,9 +218,6 @@ def launch_hf_job(
 
     # Generate job name
     if name is None:
-        import hashlib
-        import time
-
         timestamp = int(time.time())
         hash_part = hashlib.md5(f"{model}{dataset}{timestamp}".encode()).hexdigest()[:8]
         name = f"factory-{flavor}-{hash_part}"
