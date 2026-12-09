@@ -38,6 +38,7 @@ class SandboxExecutor:
             result = subprocess.run(
                 cmd,
                 shell=True,
+                check=False,
                 cwd=cwd,
                 capture_output=True,
                 text=True,
