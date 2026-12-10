@@ -1,7 +1,7 @@
 # Dockerfile for factory-sandbox Cloud Run Job
 # One execution per agent node: clone repo, make worktree, run boty, run checks
 
-FROM node:20-slim AS base
+FROM node:22-slim AS base
 
 # Install git and other tools
 RUN apt-get update && apt-get install -y \
@@ -28,7 +28,7 @@ COPY tsconfig.json ./
 RUN npm run build --workspace=packages/sdk --workspace=packages/cli
 
 # Runtime stage
-FROM node:20-slim
+FROM node:22-slim
 
 RUN apt-get update && apt-get install -y \
     git \

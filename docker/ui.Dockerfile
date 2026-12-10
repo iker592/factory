@@ -1,7 +1,7 @@
 # Dockerfile for factory-ui Cloud Run service
 # Next.js standalone build for Cloud Run
 
-FROM node:20-slim AS base
+FROM node:22-slim AS base
 
 WORKDIR /app
 
@@ -23,7 +23,7 @@ RUN npm run build --workspace=packages/observability
 RUN npm run build --workspace=apps/ui
 
 # Runtime stage
-FROM node:20-slim
+FROM node:22-slim
 
 WORKDIR /app
 

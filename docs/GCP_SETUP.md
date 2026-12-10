@@ -1,297 +1,109 @@
-# GCP Setup for Factory
+# GCP setup for factory
 
-This document lists exactly what must be created in GCP for the factory to run.
-All resources are in region `us-east1` (South Carolina).
+Region is `us-east1`. Hugging Face still hosts the models. This page matches the project Forge already created, then lists what is still left.
 
-## Prerequisites
+## Already created
 
-- Google Cloud account with billing enabled
-- Project created: `iker-factory` (or your chosen name)
-- Budget alerts configured: $25, $50, $100
+| Resource | Name |
+| --- | --- |
+| Project | `iker-factory` (number `359465530233`) |
+| Region | `us-east1` |
+| Firestore | database `(default)`, Native mode |
+| Transcript bucket | `gs://iker-factory-transcripts` |
+| Artifact Registry | Docker repository `factory` in `us-east1` |
+| Secrets | `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `NOTION_TOKEN` |
+| Service accounts | `factory-ui`, `factory-runner`, `factory-sandbox`, `factory-scheduler`, `factory-deployer` (all `@iker-factory.iam.gserviceaccount.com`) |
+| Workload Identity | `projects/359465530233/locations/global/workloadIdentityPools/github/providers/github-oidc` |
 
-## APIs to Enable
+`factory-deployer` can be impersonated only from `refs/heads/main` on `iker592/factory`. That condition is on the provider. The deploy workflow also runs only on pushes to `main`.
 
-```bash
-gcloud services enable \
-  run.googleapis.com \
-  artifactregistry.googleapis.com \
-  firestore.googleapis.com \
-  secretmanager.googleapis.com \
-  cloudscheduler.googleapis.com \
-  iap.googleapis.com \
-  iam.googleapis.com \
-  iamcredentials.googleapis.com \
-  sts.googleapis.com \
-  logging.googleapis.com
+Images are `us-east1-docker.pkg.dev/iker-factory/factory/<name>:<git-sha>` for `sandbox`, `runner`, and `ui`.
+
+## Names the jobs use
+
+`.github/workflows/deploy.yml` deploys these on `main`.
+
+| Workload | Service account | Secrets mounted | Entrypoint |
+| --- | --- | --- | --- |
+| Cloud Run Job `factory-intake` | `factory-runner` | `NOTION_TOKEN` | `/intake-entrypoint.sh` → `node packages/cli/dist/intake.js` |
+| Cloud Run Job `factory-run-ticket` | `factory-runner` | `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `NOTION_TOKEN` | `/run-ticket-entrypoint.sh` → `node packages/cli/dist/run-ticket.js <ticketId>` |
+| Cloud Run Job `factory-sandbox` | `factory-sandbox` | `HF_TOKEN` | `/entrypoint.sh` |
+| Cloud Run service `factory-ui` | `factory-ui` | none | `node apps/ui/server.js` |
+
+`HF_TOKEN` is also mounted as `HF_API_KEY` and `FACTORY_API_KEY`, which is what the harness reads. The secret value stays in Secret Manager.
+
+Shared env: `GCP_PROJECT_ID=iker-factory`, `GCP_REGION=us-east1`, `GCS_BUCKET=iker-factory-transcripts`. Run-ticket also sets `HF_MONTHLY_CAP_USD=50`.
+
+There is no `GITHUB_TOKEN` secret in this project. A sandbox clone cannot authenticate to GitHub until that credential exists.
+
+## Firestore documents
+
+```
+runs/{runId}                         run summary
+runs/{runId}/events/{seq}            board event (seq is the document id)
+spend/{YYYY-MM}                      totalUsd, updatedAt
+spend/{YYYY-MM}/calls/{callId}       one Hugging Face model_call
 ```
 
-## Service Accounts
+`totalUsd` is the UTC month-to-date HF cost, including an in-flight reservation until that call settles. `model_call` events record the priced cost. A DAG that would pass the cap appends `run_done` with `reason: budget_exceeded` and does not start the next call.
 
-Create these service accounts with the specified roles:
+## Remaining for Forge
 
-### 1. UI Service Account (`factory-ui@PROJECT.iam.gserviceaccount.com`)
-- Roles:
-  - `roles/datastore.user` (Firestore read)
-  - `roles/storage.objectViewer` (Cloud Storage read)
+These three are not done yet. Do the role grants before the first deploy, or the deploy workflow cannot act as the runtime service accounts.
 
-### 2. Runner Service Account (`factory-runner@PROJECT.iam.gserviceaccount.com`)
-- Roles:
-  - `roles/datastore.user` (Firestore write)
-  - `roles/storage.objectAdmin` (Cloud Storage read/write)
-  - `roles/run.developer` (start sandbox jobs)
-  - `roles/secretmanager.secretAccessor` (all secrets)
+### 1. Role grants
 
-### 3. Sandbox Service Account (`factory-sandbox@PROJECT.iam.gserviceaccount.com`)
-- Roles:
-  - `roles/storage.objectCreator` (create objects in its run prefix only)
-  - Access to `GITHUB_TOKEN` and `FACTORY_API_KEY` secrets only (not CLAUDE or NOTION tokens)
+- `factory-ui`: `roles/datastore.user`; `roles/storage.objectViewer` on `gs://iker-factory-transcripts`
+- `factory-runner`: `roles/datastore.user`; `roles/storage.objectAdmin` on the bucket; `roles/run.developer` on `factory-sandbox` and `factory-run-ticket`; `roles/secretmanager.secretAccessor` on `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and `NOTION_TOKEN`
+- `factory-sandbox`: `roles/storage.objectCreator` on the bucket; `roles/secretmanager.secretAccessor` on `HF_TOKEN` only
+- `factory-scheduler`: `roles/run.invoker` on the `factory-intake` job (after that job exists)
+- `factory-deployer`: `roles/artifactregistry.writer` on repo `factory`; `roles/run.admin`; `roles/iam.serviceAccountUser` on `factory-ui`, `factory-runner`, and `factory-sandbox`
 
-### 4. Scheduler Service Account (`factory-scheduler@PROJECT.iam.gserviceaccount.com`)
-- Role:
-  - `roles/run.invoker` on `factory-intake` job
+### 2. Cloud Run deploys
 
-### 5. Deployer Service Account (`factory-deployer@PROJECT.iam.gserviceaccount.com`)
-- For GitHub Actions Workload Identity Federation
-- Roles:
-  - `roles/artifactregistry.writer`
-  - `roles/run.admin`
-  - `roles/iam.serviceAccountUser` (to deploy as other service accounts)
+Push to `main` runs `.github/workflows/deploy.yml`, which builds the three images and deploys `factory-intake`, `factory-run-ticket`, `factory-sandbox`, and `factory-ui`. Until that workflow succeeds, those workloads do not exist. IAP on `factory-ui` is still a one-time console step (OAuth client in a project with no organization).
 
-## Workload Identity Federation
+### 3. Scheduler job
 
-Create a Workload Identity Pool and GitHub OIDC provider:
-
-```bash
-# Create pool
-gcloud iam workload-identity-pools create github-actions \
-  --location=global \
-  --display-name="GitHub Actions"
-
-# Create provider
-gcloud iam workload-identity-pools providers create-oidc github \
-  --location=global \
-  --workload-identity-pool=github-actions \
-  --issuer-uri=https://token.actions.githubusercontent.com \
-  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
-  --attribute-condition="assertion.repository=='iker592/factory' && assertion.ref=='refs/heads/main'"
-
-# Allow deployer to impersonate
-gcloud iam service-accounts add-iam-policy-binding factory-deployer@PROJECT.iam.gserviceaccount.com \
-  --role=roles/iam.workloadIdentityUser \
-  --member="principalSet://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/github-actions/attribute.repository/iker592/factory"
-```
-
-## Artifact Registry
-
-Create a Docker repository:
-
-```bash
-gcloud artifacts repositories create factory \
-  --repository-format=docker \
-  --location=us-east1 \
-  --description="Factory images"
-
-# Set cleanup policy to keep last 3 versions
-gcloud artifacts repositories set-cleanup-policies factory \
-  --location=us-east1 \
-  --policy='{"rules":[{"id":"keep-recent","condition":{"versionNamePrefixes":[""],"olderThan":"0s"},"action":{"type":"KEEP"},"mostRecentVersions":{"keepCount":3}}]}'
-```
-
-## Firestore
-
-Create a Firestore database in Native mode:
-
-```bash
-gcloud firestore databases create \
-  --location=us-east1 \
-  --type=firestore-native
-```
-
-### Indexes
-
-Create composite indexes for queries:
-
-```bash
-# Index for reading events by runId and seq
-gcloud firestore indexes composite create \
-  --collection-group=events \
-  --query-scope=COLLECTION \
-  --field-config field-path=runId,order=ASCENDING \
-  --field-config field-path=seq,order=ASCENDING
-```
-
-## Cloud Storage
-
-Create a bucket for transcripts:
-
-```bash
-gcloud storage buckets create gs://iker-factory-transcripts \
-  --location=us-east1 \
-  --uniform-bucket-level-access
-
-# Set lifecycle: delete after 180 days
-gcloud storage buckets update gs://iker-factory-transcripts \
-  --lifecycle-file=- <<EOF
-{
-  "lifecycle": {
-    "rule": [{
-      "action": {"type": "Delete"},
-      "condition": {"age": 180}
-    }]
-  }
-}
-EOF
-```
-
-## Secret Manager
-
-Create secrets from the secret card (values entered in Forge UI, not in this file):
-
-```bash
-# HF token (inference only)
-gcloud secrets create FACTORY_API_KEY \
-  --replication-policy=automatic
-
-# Claude subscription token
-gcloud secrets create CLAUDE_CODE_OAUTH_TOKEN \
-  --replication-policy=automatic
-
-# Notion token (read-only)
-gcloud secrets create NOTION_TOKEN \
-  --replication-policy=automatic
-
-# GitHub token (fine-grained, iker592/factory only)
-gcloud secrets create GITHUB_TOKEN \
-  --replication-policy=automatic
-```
-
-Grant access:
-- `factory-runner`: all secrets
-- `factory-sandbox`: only `GITHUB_TOKEN` and `FACTORY_API_KEY`
-
-## Cloud Run Jobs
-
-### 1. factory-sandbox
-
-```bash
-gcloud run jobs create factory-sandbox \
-  --region=us-east1 \
-  --image=us-east1-docker.pkg.dev/PROJECT/factory/sandbox:latest \
-  --service-account=factory-sandbox@PROJECT.iam.gserviceaccount.com \
-  --cpu=2 \
-  --memory=4Gi \
-  --max-retries=0 \
-  --task-timeout=1h \
-  --set-secrets=GITHUB_TOKEN=GITHUB_TOKEN:latest,FACTORY_API_KEY=FACTORY_API_KEY:latest \
-  --set-env-vars=GCS_BUCKET=iker-factory-transcripts
-```
-
-### 2. factory-intake
-
-```bash
-gcloud run jobs create factory-intake \
-  --region=us-east1 \
-  --image=us-east1-docker.pkg.dev/PROJECT/factory/runner:latest \
-  --service-account=factory-runner@PROJECT.iam.gserviceaccount.com \
-  --cpu=1 \
-  --memory=512Mi \
-  --max-retries=0 \
-  --task-timeout=10m \
-  --set-secrets=NOTION_TOKEN=NOTION_TOKEN:latest \
-  --set-env-vars=GCP_PROJECT_ID=PROJECT,GCP_REGION=us-east1
-```
-
-### 3. factory-run-ticket
-
-```bash
-gcloud run jobs create factory-run-ticket \
-  --region=us-east1 \
-  --image=us-east1-docker.pkg.dev/PROJECT/factory/runner:latest \
-  --service-account=factory-runner@PROJECT.iam.gserviceaccount.com \
-  --cpu=1 \
-  --memory=2Gi \
-  --max-retries=0 \
-  --task-timeout=7d \
-  --set-secrets=CLAUDE_CODE_OAUTH_TOKEN=CLAUDE_CODE_OAUTH_TOKEN:latest,FACTORY_API_KEY=FACTORY_API_KEY:latest,NOTION_TOKEN=NOTION_TOKEN:latest,GITHUB_TOKEN=GITHUB_TOKEN:latest \
-  --set-env-vars=GCP_PROJECT_ID=PROJECT,GCP_REGION=us-east1,GCS_BUCKET=iker-factory-transcripts
-```
-
-## Cloud Run Service (UI)
-
-```bash
-gcloud run services create factory-ui \
-  --region=us-east1 \
-  --image=us-east1-docker.pkg.dev/PROJECT/factory/ui:latest \
-  --service-account=factory-ui@PROJECT.iam.gserviceaccount.com \
-  --cpu=1 \
-  --memory=512Mi \
-  --min-instances=0 \
-  --max-instances=10 \
-  --ingress=all \
-  --set-env-vars=GCS_BUCKET=iker-factory-transcripts
-```
-
-## Identity-Aware Proxy (IAP)
-
-Enable IAP on the UI service (one-time console step in projects without an organization):
-
-1. Go to Cloud Console > Security > Identity-Aware Proxy
-2. Configure OAuth consent screen (internal)
-3. Add IAP-secured Web App OAuth client
-4. Enable IAP for factory-ui service
-5. Grant `roles/run.invoker` to `iap.serviceAgent`
-6. Add iker's Google account to the access list
-
-## Cloud Scheduler
-
-Create a job to trigger intake every 15 minutes:
+After `factory-intake` exists and `factory-scheduler` can invoke it:
 
 ```bash
 gcloud scheduler jobs create http factory-intake-trigger \
+  --project=iker-factory \
   --location=us-east1 \
   --schedule="*/15 * * * *" \
-  --uri="https://us-east1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/PROJECT/jobs/factory-intake:run" \
+  --uri="https://us-east1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/iker-factory/jobs/factory-intake:run" \
   --http-method=POST \
-  --oauth-service-account-email=factory-scheduler@PROJECT.iam.gserviceaccount.com
+  --oauth-service-account-email=factory-scheduler@iker-factory.iam.gserviceaccount.com
 ```
 
-## GitHub Repository Variables
+## Job entrypoints
 
-Add these as repository variables (not secrets) in GitHub:
+**factory-intake** (every 15 minutes, once the Scheduler job exists):
 
-- `GCP_PROJECT_ID`: your GCP project ID
-- `WIF_PROVIDER`: `projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/github-actions/providers/github`
-- `WIF_SERVICE_ACCOUNT`: `factory-deployer@PROJECT.iam.gserviceaccount.com`
+1. Query Notion for tickets with status New.
+2. Claim each ticket.
+3. Start `factory-run-ticket` with the ticket id.
 
-## Smoke Tests
+The claim and job start are still a stub in `packages/cli/src/intake.ts`. The spend guard runs in run-ticket, not in intake.
 
-After deployment, verify:
+**factory-run-ticket**:
 
-1. UI loads behind IAP and refuses another Google account
-2. Manual intake run claims a test Notion ticket
-3. Sandbox execution writes results to Cloud Storage
-4. Events appear in Firestore and in the UI
+1. Read the month total from `spend/{YYYY-MM}`.
+2. Price the next HF call from `packages/sdk/src/hf-prices.ts` (default 20,000 input and 1,500 output tokens on `Qwen/Qwen4-35B-A3B`, unless `HF_NEXT_MODEL` is set).
+3. If month-to-date plus that estimate would pass `HF_MONTHLY_CAP_USD` (default $50), log `budget_exceeded` and do not start the ticket.
+4. Otherwise run the coordinator, validator, and executor. `DagExecutor` with `hfSpend` records each `model_call` and, when the next call would pass the cap, stops the DAG and appends `run_done` with `reason: budget_exceeded`.
 
-## Teardown (after migration succeeds)
+**factory-sandbox** (one execution per DAG node):
 
-With iker's approval:
+1. Clone the repo and make a worktree.
+2. Run boty and the checks.
+3. Write transcripts under `gs://iker-factory-transcripts`.
 
-1. Disable PR #8 cron workflow in `.github/workflows`
-2. Delete Vercel `factory-ui` project
-3. Delete Neon database
-4. Delete Vercel Blob store
-5. Remove copied GitHub Actions secrets (HF, Notion, etc.)
+## Smoke checks after the remaining steps
 
-## Cost Monitoring
-
-- Budgets alert at $25, $50, $100 per month
-- Review Cloud Billing report weekly
-- Compare with the cost table in the design document
-
-## Notes
-
-- No service account keys: Workload Identity Federation authenticates GitHub Actions
-- Secrets are mounted as environment variables on jobs/services
-- Egress is open by default; an allowlist adds networking cost
-- Cloud Run Jobs bill the full instance lifetime, including time waiting on model calls
-- Free tiers apply once per billing account per month (see design doc for details)
+1. UI loads behind IAP and refuses another Google account.
+2. An intake run claims a test Notion ticket.
+3. A sandbox execution writes to `gs://iker-factory-transcripts`.
+4. A board event appears in Firestore `(default)` and in the UI.
+5. A month document `spend/{YYYY-MM}` grows when a model call is recorded, and a ticket is refused when that total plus the next estimate would pass the cap.

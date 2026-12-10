@@ -116,7 +116,7 @@ export async function createFirestoreDataSource(): Promise<FactoryDataSource> {
   
   const db = new Firestore();
   const storage = new Storage();
-  const bucketName = process.env.GCS_BUCKET ?? 'factory-transcripts';
+  const bucketName = process.env.GCS_BUCKET ?? 'iker-factory-transcripts';
   const bucket = storage.bucket(bucketName);
   
   // Type assertions needed to bridge between Google Cloud SDK types and our interfaces

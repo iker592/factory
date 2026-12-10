@@ -1,7 +1,7 @@
 # Dockerfile for factory-intake and factory-run-ticket Cloud Run Jobs
 # Runs the coordinator and executor
 
-FROM node:20-slim AS base
+FROM node:22-slim AS base
 
 # Install curl for health checks
 RUN apt-get update && apt-get install -y \
@@ -27,7 +27,7 @@ COPY tsconfig.json ./
 RUN npm run build
 
 # Runtime stage
-FROM node:20-slim
+FROM node:22-slim
 
 RUN apt-get update && apt-get install -y \
     curl \

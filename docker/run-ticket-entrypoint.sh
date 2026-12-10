@@ -8,9 +8,9 @@ echo "Running ticket: ${1}"
 
 # Environment variables:
 #   CLAUDE_CODE_OAUTH_TOKEN (for Opus coordinator)
-#   FACTORY_API_KEY, FACTORY_BASE_URL, FACTORY_MODEL (for DeepSeek fallback)
-#   NOTION_TOKEN, GITHUB_TOKEN
-#   GCP_PROJECT_ID, GCP_REGION, GCS_BUCKET
+#   HF_TOKEN (also mounted as HF_API_KEY and FACTORY_API_KEY)
+#   NOTION_TOKEN
+#   GCP_PROJECT_ID, GCP_REGION, GCS_BUCKET, HF_MONTHLY_CAP_USD
 
 cd /app
 node packages/cli/dist/run-ticket.js "${1}"

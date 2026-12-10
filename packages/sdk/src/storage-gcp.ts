@@ -128,7 +128,7 @@ export async function createCloudStorageTranscriptStore(): Promise<TranscriptSto
   // Dynamic import to avoid requiring @google-cloud/storage in tests
   const { Storage } = await import('@google-cloud/storage');
   const storage = new Storage();
-  const bucketName = process.env.GCS_BUCKET || 'factory-transcripts';
+  const bucketName = process.env.GCS_BUCKET || 'iker-factory-transcripts';
   const bucket = storage.bucket(bucketName);
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
   return new CloudStorageTranscriptStore(bucket as unknown as StorageBucket);

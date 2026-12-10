@@ -1,20 +1,40 @@
 /**
  * Run-ticket entrypoint: coordinator, validator and executor for one ticket.
  * Started by intake for each claimed ticket.
+ * Refuses the ticket when month-to-date HF spend plus the next call's
+ * estimate would pass the monthly cap.
  */
 
-export async function runTicket(ticketId: string): Promise<void> {
-  console.log(`Running ticket: ${ticketId}`);
-  
-  // TODO: Implement full ticket execution
-  // 1. Load ticket from Notion
-  // 2. Run coordinator (Opus via Claude Code, or DeepSeek fallback) to design DAG
-  // 3. Run DAG validator
-  // 4. Run executor to schedule and execute nodes
-  // 5. Post results back to Notion and Firestore
-  
-  await Promise.resolve(); // Placeholder until implementation
-  console.log(`Ticket complete: ${ticketId}`);
+import { createFirestoreTicketGuard, runGuardedTicket } from '@factory/sdk';
+import type { TicketRunDeps, TicketRunResult } from '@factory/sdk';
+
+export async function runTicket(ticketId: string, deps?: TicketRunDeps): Promise<TicketRunResult> {
+  const resolved = deps ?? await defaultDeps();
+  const result = await runGuardedTicket(ticketId, resolved);
+  if (!result.started) {
+    console.log(JSON.stringify({
+      ticketId: result.ticketId,
+      started: false,
+      reason: result.reason,
+      monthToDateUsd: result.monthToDateUsd,
+      estimateUsd: result.estimateUsd,
+      capUsd: result.capUsd,
+    }));
+  }
+  return result;
+}
+
+async function defaultDeps(): Promise<TicketRunDeps> {
+  const guardDeps = await createFirestoreTicketGuard();
+  return {
+    guard: guardDeps.guard,
+    nextCall: guardDeps.nextCall,
+    start: async (id: string): Promise<void> => {
+      console.log(`Admitted ticket ${id}`);
+      // Coordinator, validator and DagExecutor (with hfSpend) attach here.
+      await Promise.resolve();
+    },
+  };
 }
 
 // CLI entry point

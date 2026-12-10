@@ -1,101 +1,118 @@
 name: Deploy to GCP
 
+# factory-deployer is usable only from refs/heads/main. The WIF provider
+# projects/359465530233/locations/global/workloadIdentityPools/github/providers/github-oidc
+# enforces that. This workflow does not run on any other branch.
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-# Skip if GCP vars not configured yet
-# This allows the workflow to exist without failing before GCP setup is complete
 env:
-  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  GCP_PROJECT_ID: iker-factory
   GCP_REGION: us-east1
   ARTIFACT_REGISTRY: us-east1-docker.pkg.dev
+  WIF_PROVIDER: projects/359465530233/locations/global/workloadIdentityPools/github/providers/github-oidc
+  WIF_SERVICE_ACCOUNT: factory-deployer@iker-factory.iam.gserviceaccount.com
 
 jobs:
-  check-gcp-configured:
-    runs-on: ubuntu-latest
-    outputs:
-      configured: ${{ steps.check.outputs.configured }}
-    steps:
-      - id: check
-        run: |
-          if [ -n "${{ vars.GCP_PROJECT_ID }}" ] && [ -n "${{ vars.WIF_PROVIDER }}" ] && [ -n "${{ vars.WIF_SERVICE_ACCOUNT }}" ]; then
-            echo "configured=true" >> $GITHUB_OUTPUT
-          else
-            echo "configured=false" >> $GITHUB_OUTPUT
-            echo "⚠️ GCP deployment skipped: GCP_PROJECT_ID, WIF_PROVIDER, or WIF_SERVICE_ACCOUNT not configured"
-          fi
-
   deploy:
-    needs: check-gcp-configured
-    if: needs.check-gcp-configured.outputs.configured == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
-    
+
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
-          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
-      
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
-      
+
       - name: Configure Docker for Artifact Registry
-        run: gcloud auth configure-docker ${{ env.ARTIFACT_REGISTRY }}
-      
+        run: gcloud auth configure-docker ${{ env.ARTIFACT_REGISTRY }} --quiet
+
       - name: Build and push sandbox image
         run: |
           IMAGE="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/factory/sandbox:${{ github.sha }}"
           docker build -f docker/sandbox.Dockerfile -t "${IMAGE}" .
           docker push "${IMAGE}"
           echo "SANDBOX_IMAGE=${IMAGE}" >> $GITHUB_ENV
-      
+
       - name: Build and push runner image
         run: |
           IMAGE="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/factory/runner:${{ github.sha }}"
           docker build -f docker/runner.Dockerfile -t "${IMAGE}" .
           docker push "${IMAGE}"
           echo "RUNNER_IMAGE=${IMAGE}" >> $GITHUB_ENV
-      
+
       - name: Build and push UI image
         run: |
           IMAGE="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/factory/ui:${{ github.sha }}"
           docker build -f docker/ui.Dockerfile -t "${IMAGE}" .
           docker push "${IMAGE}"
           echo "UI_IMAGE=${IMAGE}" >> $GITHUB_ENV
-      
+
       - name: Deploy sandbox job
         run: |
-          gcloud run jobs update factory-sandbox \
+          gcloud run jobs deploy factory-sandbox \
+            --project=${{ env.GCP_PROJECT_ID }} \
             --region=${{ env.GCP_REGION }} \
             --image="${{ env.SANDBOX_IMAGE }}" \
-            --max-retries=0
-      
+            --service-account=factory-sandbox@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com \
+            --cpu=2 \
+            --memory=4Gi \
+            --max-retries=0 \
+            --task-timeout=1h \
+            --set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest \
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts
+
       - name: Deploy intake job
         run: |
-          gcloud run jobs update factory-intake \
+          gcloud run jobs deploy factory-intake \
+            --project=${{ env.GCP_PROJECT_ID }} \
             --region=${{ env.GCP_REGION }} \
             --image="${{ env.RUNNER_IMAGE }}" \
+            --service-account=factory-runner@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com \
+            --cpu=1 \
+            --memory=512Mi \
+            --max-retries=0 \
+            --task-timeout=10m \
             --command=/intake-entrypoint.sh \
-            --max-retries=0
-      
+            --set-secrets=NOTION_TOKEN=NOTION_TOKEN:latest \
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts
+
       - name: Deploy run-ticket job
         run: |
-          gcloud run jobs update factory-run-ticket \
+          gcloud run jobs deploy factory-run-ticket \
+            --project=${{ env.GCP_PROJECT_ID }} \
             --region=${{ env.GCP_REGION }} \
             --image="${{ env.RUNNER_IMAGE }}" \
+            --service-account=factory-runner@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com \
+            --cpu=1 \
+            --memory=2Gi \
+            --max-retries=0 \
+            --task-timeout=168h \
             --command=/run-ticket-entrypoint.sh \
-            --max-retries=0
-      
+            --set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest,CLAUDE_CODE_OAUTH_TOKEN=CLAUDE_CODE_OAUTH_TOKEN:latest,NOTION_TOKEN=NOTION_TOKEN:latest \
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts,HF_MONTHLY_CAP_USD=50
+
       - name: Deploy UI service
         run: |
-          gcloud run services update factory-ui \
+          gcloud run deploy factory-ui \
+            --project=${{ env.GCP_PROJECT_ID }} \
             --region=${{ env.GCP_REGION }} \
-            --image="${{ env.UI_IMAGE }}"
+            --image="${{ env.UI_IMAGE }}" \
+            --service-account=factory-ui@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com \
+            --cpu=1 \
+            --memory=512Mi \
+            --min-instances=0 \
+            --max-instances=10 \
+            --ingress=all \
+            --no-allow-unauthenticated \
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts

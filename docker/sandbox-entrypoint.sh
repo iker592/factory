@@ -4,8 +4,8 @@ set -euo pipefail
 # Cloud Run Job sandbox entrypoint
 # Environment variables:
 #   RUN_ID, NODE_ID, TASK_LOCATION, REPO_URL, REPO_REF
-#   GITHUB_TOKEN, FACTORY_API_KEY, FACTORY_BASE_URL, FACTORY_MODEL
-#   GCS_BUCKET
+#   HF_TOKEN (also mounted as HF_API_KEY and FACTORY_API_KEY)
+#   FACTORY_BASE_URL, FACTORY_MODEL, GCS_BUCKET
 
 echo "Sandbox starting: run=${RUN_ID} node=${NODE_ID}"
 
