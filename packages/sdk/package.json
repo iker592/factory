@@ -15,6 +15,9 @@
     "clean": "rm -rf dist *.tsbuildinfo"
   },
   "dependencies": {
+    "@google-cloud/firestore": "^9.4.1",
+    "@google-cloud/run": "^4.4.0",
+    "@google-cloud/storage": "^9.0.0",
     "openai": "^4.77.3"
   }
 }

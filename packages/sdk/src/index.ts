@@ -44,6 +44,18 @@ export { DEFAULT_ROLE_CONFIG, loadRoleConfig, getModelConfig, validateApiKeys } 
 export type { Runtime, RuntimeMessage, CompletionRequest, CompletionResponse, StreamEvent } from './runtime.js';
 export type { SwarmRole, ModelConfig, RoleConfig } from './config.js';
 export type { UsageRecord } from './usage.js';
+export { HF_PRICES, DEFAULT_HF_MONTHLY_CAP_USD } from './hf-prices.js';
+export {
+  HfSpendGuard,
+  priceModelCall,
+  readHfMonthlyCapUsd,
+  utcMonthId,
+  wouldPassCap,
+} from './hf-spend.js';
+export { runGuardedTicket, createFirestoreTicketGuard } from './ticket-runner.js';
+export { createFirestoreSpendLedger } from './spend-firestore.js';
+export type { PricedCall, SpendDecision } from './hf-spend.js';
+export type { TicketRunDeps, TicketRunResult } from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';
 
 // Notion intake

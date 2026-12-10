@@ -1,0 +1,258 @@
+/**
+ * Hugging Face monthly spend guard.
+ * Month-to-date cost lives in the spend ledger (Firestore in production).
+ * A call is refused when month-to-date plus its estimate would pass the cap.
+ */
+
+import type { BoardEvent, EventSink } from './storage.js';
+import {
+  DEFAULT_HF_MONTHLY_CAP_USD,
+  HF_PRICES,
+  type TokenCounts,
+} from './hf-prices.js';
+import { DocumentSpendLedger } from './spend-ledger.js';
+
+export interface PricedCall {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+}
+
+export function utcMonthId(date: Date): string {
+  const year = date.getUTCFullYear().toString();
+  const month = (date.getUTCMonth() + 1).toString().padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+export function readHfMonthlyCapUsd(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env['HF_MONTHLY_CAP_USD'];
+  if (raw === undefined || raw.trim() === '') return DEFAULT_HF_MONTHLY_CAP_USD;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error('HF_MONTHLY_CAP_USD must be a finite number greater than 0');
+  }
+  return value;
+}
+
+function assertTokens(tokens: TokenCounts): void {
+  const fields: Array<[string, number]> = [
+    ['inputTokens', tokens.inputTokens],
+    ['outputTokens', tokens.outputTokens],
+    ['cachedInputTokens', tokens.cachedInputTokens],
+  ];
+  for (const [name, value] of fields) {
+    if (!Number.isInteger(value) || value < 0) {
+      throw new Error(`${name} must be a non-negative integer`);
+    }
+  }
+  if (tokens.cachedInputTokens > tokens.inputTokens) {
+    throw new Error('cachedInputTokens cannot exceed inputTokens');
+  }
+}
+
+export function priceModelCall(model: string, tokens: TokenCounts): number {
+  assertTokens(tokens);
+  const price = HF_PRICES.models[model];
+  if (price === undefined) {
+    throw new Error(`No pinned HF price for model ${model}`);
+  }
+  const uncached = tokens.inputTokens - tokens.cachedInputTokens;
+  const cost = (uncached / 1_000_000) * price.inputPerMillion
+    + (tokens.cachedInputTokens / 1_000_000) * price.cachedInputPerMillion
+    + (tokens.outputTokens / 1_000_000) * price.outputPerMillion;
+  if (!Number.isFinite(cost) || cost < 0) {
+    throw new Error(`Invalid cost for model ${model}`);
+  }
+  return cost;
+}
+
+/** True when month-to-date plus the next estimate would pass the cap. Equal to the cap is still allowed. */
+export function wouldPassCap(monthToDateUsd: number, estimateUsd: number, capUsd: number): boolean {
+  return monthToDateUsd + estimateUsd > capUsd;
+}
+
+export type SpendDecision =
+  | {
+      allowed: true;
+      month: string;
+      monthToDateUsd: number;
+      estimateUsd: number;
+      capUsd: number;
+    }
+  | {
+      allowed: false;
+      reason: 'budget_exceeded';
+      month: string;
+      monthToDateUsd: number;
+      estimateUsd: number;
+      capUsd: number;
+    };
+
+export interface ModelCallEvent extends BoardEvent {
+  kind: 'model_call';
+  model: string;
+  callId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  costUsd: number;
+}
+
+export interface RunDoneEvent extends BoardEvent {
+  kind: 'run_done';
+  reason: 'budget_exceeded';
+  monthToDateUsd: number;
+  estimateUsd: number;
+  capUsd: number;
+}
+
+export interface HfSpendGuardOptions {
+  capUsd?: number;
+  now?: () => Date;
+  events?: EventSink;
+}
+
+function assertCallId(callId: string): void {
+  if (callId.length === 0 || callId.includes('/')) {
+    throw new Error('callId must be a non-empty id without slashes');
+  }
+}
+
+export class HfSpendGuard {
+  readonly capUsd: number;
+  private readonly now: () => Date;
+  private readonly events: EventSink | undefined;
+
+  constructor(
+    private readonly ledger: DocumentSpendLedger,
+    options: HfSpendGuardOptions = {},
+  ) {
+    this.capUsd = options.capUsd ?? readHfMonthlyCapUsd();
+    if (!Number.isFinite(this.capUsd) || this.capUsd <= 0) {
+      throw new Error('HF monthly cap must be a finite number greater than 0');
+    }
+    this.now = options.now ?? ((): Date => new Date());
+    this.events = options.events;
+  }
+
+  defaultTokens(): TokenCounts {
+    return { ...HF_PRICES.defaultNextCall };
+  }
+
+  async decide(call: PricedCall): Promise<SpendDecision> {
+    const estimateUsd = priceModelCall(call.model, call);
+    const month = utcMonthId(this.now());
+    const monthToDateUsd = await this.ledger.monthTotal(month);
+    const base = { month, monthToDateUsd, estimateUsd, capUsd: this.capUsd };
+    if (wouldPassCap(monthToDateUsd, estimateUsd, this.capUsd)) {
+      return { allowed: false, reason: 'budget_exceeded', ...base };
+    }
+    return { allowed: true, ...base };
+  }
+
+  /**
+   * Hold the next call's estimate against the month total.
+   * A second begin with the same callId does not reserve twice.
+   */
+  async beginCall(input: { callId: string; runId: string } & PricedCall): Promise<SpendDecision> {
+    assertCallId(input.callId);
+    const estimateUsd = priceModelCall(input.model, input);
+    const month = utcMonthId(this.now());
+    const ts = this.now().toISOString();
+    const reserved = await this.ledger.reserveWithinCap({
+      month,
+      callId: input.callId,
+      estimateUsd,
+      capUsd: this.capUsd,
+      updatedAt: ts,
+      model: input.model,
+      runId: input.runId,
+    });
+    if (!reserved.ok) {
+      return {
+        allowed: false,
+        reason: 'budget_exceeded',
+        month,
+        monthToDateUsd: reserved.totalUsd,
+        estimateUsd,
+        capUsd: this.capUsd,
+      };
+    }
+    const monthToDateBefore = reserved.totalUsd - reserved.reservedUsd;
+    return {
+      allowed: true,
+      month,
+      monthToDateUsd: monthToDateBefore,
+      estimateUsd,
+      capUsd: this.capUsd,
+    };
+  }
+
+  async finishCall(input: {
+    callId: string;
+    runId: string;
+    seq: number;
+  } & PricedCall): Promise<{ costUsd: number; monthToDateUsd: number; duplicate: boolean; event: ModelCallEvent }> {
+    assertCallId(input.callId);
+    const costUsd = priceModelCall(input.model, input);
+    const month = utcMonthId(this.now());
+    const ts = this.now().toISOString();
+    const settled = await this.ledger.settle({
+      month,
+      callId: input.callId,
+      costUsd,
+      updatedAt: ts,
+      inputTokens: input.inputTokens,
+      outputTokens: input.outputTokens,
+      cachedInputTokens: input.cachedInputTokens,
+    });
+    const event: ModelCallEvent = {
+      runId: input.runId,
+      seq: input.seq,
+      ts,
+      kind: 'model_call',
+      model: input.model,
+      callId: input.callId,
+      inputTokens: input.inputTokens,
+      outputTokens: input.outputTokens,
+      cachedInputTokens: input.cachedInputTokens,
+      costUsd: settled.costUsd,
+    };
+    if (!settled.duplicate) {
+      await this.append(event);
+    }
+    return { costUsd: settled.costUsd, monthToDateUsd: settled.totalUsd, duplicate: settled.duplicate, event };
+  }
+
+  async releaseCall(callId: string): Promise<void> {
+    assertCallId(callId);
+    const month = utcMonthId(this.now());
+    await this.ledger.release(month, callId, this.now().toISOString());
+  }
+
+  async emitRunDone(input: {
+    runId: string;
+    seq: number;
+    monthToDateUsd: number;
+    estimateUsd: number;
+    capUsd: number;
+  }): Promise<RunDoneEvent> {
+    const event: RunDoneEvent = {
+      runId: input.runId,
+      seq: input.seq,
+      ts: this.now().toISOString(),
+      kind: 'run_done',
+      reason: 'budget_exceeded',
+      monthToDateUsd: input.monthToDateUsd,
+      estimateUsd: input.estimateUsd,
+      capUsd: input.capUsd,
+    };
+    await this.append(event);
+    return event;
+  }
+
+  private async append(event: BoardEvent): Promise<void> {
+    if (this.events) await this.events.append(event);
+  }
+}

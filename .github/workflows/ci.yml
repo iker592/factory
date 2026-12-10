@@ -7,6 +7,22 @@ on:
     branches: ['**']
 
 jobs:
+  check-no-vercel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Check for Vercel/Neon imports
+        run: |
+          if grep -r "from ['\"]@vercel\|require(['\"]@vercel\|import.*@vercel\|from ['\"]@neondatabase\|require(['\"]@neondatabase\|from ['\"]@neon\|require(['\"]@neon" \
+              --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" \
+              --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.next \
+              packages/ apps/ docker/ 2>/dev/null; then
+            echo "❌ Found Vercel or Neon imports"
+            exit 1
+          fi
+          echo "✅ No Vercel or Neon imports found"
+
   test-typescript:
     runs-on: ubuntu-latest
     steps:
@@ -15,7 +31,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
       
       - name: Install dependencies
