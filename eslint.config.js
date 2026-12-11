@@ -25,6 +25,6 @@ export default [
     },
   },
   {
-    ignores: ['dist/**', 'node_modules/**', 'fixtures/**', '**/dist/**'],
+    ignores: ['dist/**', 'node_modules/**', 'fixtures/**', '**/dist/**', 'apps/**'],
   },
 ];
