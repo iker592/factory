@@ -1,16 +1,16 @@
 /**
- * Run-ticket entrypoint: coordinator, validator and executor for one ticket.
- * Started by intake for each claimed ticket.
+ * Run-ticket entrypoint: admit one ticket, then execute its DAG.
  * Refuses the ticket when month-to-date HF spend plus the next call's
- * estimate would pass the monthly cap.
+ * estimate would pass the monthly cap. The executor is built with hfSpend,
+ * so a running DAG stops with run_done when a later call would pass the cap.
  */
 
-import { createFirestoreTicketGuard, runGuardedTicket } from '@factory/sdk';
-import type { TicketRunDeps, TicketRunResult } from '@factory/sdk';
+import { DagValidator, RuntimeFactory, createFirestoreTicketGuard, defaultTicketDag, runTicketDag } from '@factory/sdk';
+import type { Runtime, TicketDagDeps, TicketRunResult } from '@factory/sdk';
 
-export async function runTicket(ticketId: string, deps?: TicketRunDeps): Promise<TicketRunResult> {
-  const resolved = deps ?? await defaultDeps();
-  const result = await runGuardedTicket(ticketId, resolved);
+export async function runTicket(ticketId: string, deps?: TicketDagDeps): Promise<TicketRunResult> {
+  const resolved = deps ?? await productionDeps(ticketId);
+  const result = await runTicketDag(ticketId, resolved);
   if (!result.started) {
     console.log(JSON.stringify({
       ticketId: result.ticketId,
@@ -20,20 +20,36 @@ export async function runTicket(ticketId: string, deps?: TicketRunDeps): Promise
       estimateUsd: result.estimateUsd,
       capUsd: result.capUsd,
     }));
+  } else if (result.stoppedReason === 'budget_exceeded') {
+    console.log(JSON.stringify({
+      ticketId: result.ticketId,
+      started: true,
+      stoppedReason: result.stoppedReason,
+    }));
   }
   return result;
 }
 
-async function defaultDeps(): Promise<TicketRunDeps> {
+async function productionDeps(ticketId: string): Promise<TicketDagDeps> {
   const guardDeps = await createFirestoreTicketGuard();
+  const dag = defaultTicketDag(ticketId);
+  const validation = new DagValidator().validate(dag);
+  if (!validation.valid) {
+    const messages = validation.errors.map(error => error.message).join('; ');
+    throw new Error(`Ticket DAG is invalid: ${messages}`);
+  }
+  const roleRuntimes = new Map<string, Runtime>([
+    ['builder', RuntimeFactory.createForRole('builder')],
+    ['verifier', RuntimeFactory.createForRole('verifier')],
+    ['reviewer', RuntimeFactory.createForRole('reviewer')],
+  ]);
   return {
     guard: guardDeps.guard,
     nextCall: guardDeps.nextCall,
-    start: async (id: string): Promise<void> => {
-      console.log(`Admitted ticket ${id}`);
-      // Coordinator, validator and DagExecutor (with hfSpend) attach here.
-      await Promise.resolve();
-    },
+    dag,
+    roleRuntimes,
+    repoPath: process.env['REPO_PATH'] ?? '/workspace/repo',
+    boardPath: process.env['BOARD_PATH'] ?? '/tmp/factory-board.jsonl',
   };
 }
 
@@ -44,7 +60,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     console.error('Usage: run-ticket <ticketId>');
     process.exit(1);
   }
-  
+
   runTicket(ticketId).catch(err => {
     console.error('Run ticket failed:', err);
     process.exit(1);

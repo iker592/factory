@@ -92,7 +92,7 @@ The claim and job start are still a stub in `packages/cli/src/intake.ts`. The sp
 1. Read the month total from `spend/{YYYY-MM}`.
 2. Price the next HF call from `packages/sdk/src/hf-prices.ts` (default 20,000 input and 1,500 output tokens on `Qwen/Qwen4-35B-A3B`, unless `HF_NEXT_MODEL` is set).
 3. If month-to-date plus that estimate would pass `HF_MONTHLY_CAP_USD` (default $50), log `budget_exceeded` and do not start the ticket.
-4. Otherwise run the coordinator, validator, and executor. `DagExecutor` with `hfSpend` records each `model_call` and, when the next call would pass the cap, stops the DAG and appends `run_done` with `reason: budget_exceeded`.
+4. Otherwise build a `DagExecutor` with `hfSpend` set to that guard and run the ticket DAG (builder, then verifier, then reviewer, unless a caller supplies another DAG). Each `model_call` is priced. When the next call would pass the cap, the executor appends `run_done` with `reason: budget_exceeded` and does not start that call.
 
 **factory-sandbox** (one execution per DAG node):
 

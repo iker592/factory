@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Runs the coordinator, validator and executor for one ticket
+# Admits one ticket, then runs its DAG on DagExecutor with hfSpend.
 # Ticket ID passed as first argument
 
 echo "Running ticket: ${1}"

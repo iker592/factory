@@ -52,10 +52,10 @@ export {
   utcMonthId,
   wouldPassCap,
 } from './hf-spend.js';
-export { runGuardedTicket, createFirestoreTicketGuard } from './ticket-runner.js';
+export { runGuardedTicket, runTicketDag, defaultTicketDag, createFirestoreTicketGuard } from './ticket-runner.js';
 export { createFirestoreSpendLedger } from './spend-firestore.js';
 export type { PricedCall, SpendDecision } from './hf-spend.js';
-export type { TicketRunDeps, TicketRunResult } from './ticket-runner.js';
+export type { TicketRunDeps, TicketDagDeps, TicketRunResult } from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';
 
 // Notion intake
