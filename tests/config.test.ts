@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { DEFAULT_ROLE_CONFIG, getModelConfig, validateApiKeys, loadRoleConfig } from '../packages/sdk/src/config.js';
+import type { SwarmRole } from '../packages/sdk/src/config.js';
+import { HF_PRICES } from '../packages/sdk/src/hf-prices.js';
 
 describe('Configuration', () => {
   const originalEnv = process.env;
@@ -28,7 +30,7 @@ describe('Configuration', () => {
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
       expect(config.apiKeyEnvVar).toBe('HF_API_KEY');
-      expect(config.providerSuffix).toContain('provider=together');
+      expect(config.providerSuffix).toBe('?provider=primeintellect');
     });
 
     it('should have correct verifier config', () => {
@@ -45,7 +47,7 @@ describe('Configuration', () => {
       expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
-      expect(config.providerSuffix).toContain('provider=together');
+      expect(config.providerSuffix).toBe('?provider=cohere');
     });
 
     it('should have correct fallback coordinator config', () => {
@@ -110,17 +112,24 @@ describe('Configuration', () => {
   });
 
   describe('provider pinning', () => {
-    it('should pin provider to avoid DeepInfra', () => {
-      const builderConfig = getModelConfig('builder');
-      const reviewerConfig = getModelConfig('reviewer');
-      
-      // Verify provider suffix is set for HF router models
-      expect(builderConfig.providerSuffix).toBeTruthy();
-      expect(reviewerConfig.providerSuffix).toBeTruthy();
-      
-      // Verify it uses together provider
-      expect(builderConfig.providerSuffix).toContain('provider=together');
-      expect(reviewerConfig.providerSuffix).toContain('provider=together');
+    it('fails when an HF role has no pinned price for its configured provider', () => {
+      const priced: Array<[SwarmRole, string, string]> = [];
+      for (const role of Object.keys(DEFAULT_ROLE_CONFIG) as SwarmRole[]) {
+        const config = DEFAULT_ROLE_CONFIG[role];
+        if (config.runtime !== 'boty') continue;
+        const match = /^\?provider=([a-z0-9-]+)$/.exec(config.providerSuffix ?? '');
+        const provider = match?.[1];
+        if (provider === undefined) {
+          throw new Error(`${role} has no HF provider`);
+        }
+        priced.push([role, provider, HF_PRICES.models[config.model]?.provider ?? '']);
+      }
+      expect(priced).toEqual([
+        ['builder', 'primeintellect', 'primeintellect'],
+        ['verifier', 'primeintellect', 'primeintellect'],
+        ['reviewer', 'cohere', 'cohere'],
+        ['fallback_coordinator', 'cohere', 'cohere'],
+      ]);
     });
   });
 });

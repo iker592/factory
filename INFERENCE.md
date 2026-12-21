@@ -45,7 +45,7 @@ const runtime = new BotyRuntime({
   baseUrl: 'https://router.huggingface.co/v1',
   apiKey: process.env.HF_API_KEY!,
   model: 'Qwen/Qwen4-35B-A3B',
-  providerSuffix: '?provider=together', // Pin to Together, avoid DeepInfra
+  providerSuffix: '?provider=primeintellect', // Same route as hf-prices.ts
 });
 ```
 
@@ -75,7 +75,7 @@ const config = getModelConfig('builder');
 //   runtime: 'boty',
 //   baseUrl: 'https://router.huggingface.co/v1',
 //   apiKeyEnvVar: 'HF_API_KEY',
-//   providerSuffix: '?provider=together'
+//   providerSuffix: '?provider=primeintellect'
 // }
 ```
 
@@ -187,14 +187,14 @@ This maximizes cache hits across multiple calls with the same context.
 
 ## Provider Pinning
 
-HuggingFace router calls use provider pinning to avoid DeepInfra:
+HuggingFace router calls pin one provider per model, the same provider `hf-prices.ts` prices. Qwen uses primeintellect fp8. DeepSeek uses cohere fp8.
 
 ```typescript
 // Config specifies provider suffix
-providerSuffix: '?provider=together'
+providerSuffix: '?provider=primeintellect'
 
 // Runtime appends to model name when making API call
-const modelWithProvider = 'Qwen/Qwen4-35B-A3B?provider=together';
+const modelWithProvider = 'Qwen/Qwen4-35B-A3B?provider=primeintellect';
 ```
 
 Verify pinning from HF docs: https://huggingface.co/docs/api-inference/supported-models
