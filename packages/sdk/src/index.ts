@@ -1,0 +1,53 @@
+// Legacy exports (milestone 1)
+export { Runner } from './runner.js';
+export { RunLogger } from './logger.js';
+export { OpenAIModel, createModelFromEnv } from './model.js';
+export type { Model } from './model.js';
+export type {
+  FactoryConfig,
+  TaskConfig,
+  AttemptResult,
+  RunResult,
+  ModelRequest,
+  ModelResponse,
+} from './types.js';
+
+// DAG and coordinator exports (W1)
+export { DagBuilder, createCoordinatorTools, Coordinator } from './coordinator.js';
+export type { CoordinatorTool, CoordinatorRun } from './coordinator.js';
+export { DagValidator } from './dag-validator.js';
+export { DagExecutor } from './dag-executor.js';
+export type { DagAgent, DagExecutorConfig, DagExecutionResult } from './dag-executor.js';
+export type {
+  NodeRole,
+  NodeBudget,
+  DagNode,
+  DagEdge,
+  DagSpec,
+  DagValidationError,
+  DagValidationResult,
+  NodeStatus,
+  NodeExecution,
+  DagExecutionEvent,
+} from './dag-types.js';
+export { generateSampleBoardEvents } from './board-event-schema.js';
+export type { BoardEvent } from './board-event-schema.js';
+
+// Inference layer (W2)
+export { BotyRuntime } from './boty-runtime.js';
+export { ClaudeCodeRuntime, ClaudeUsageLimitError } from './claude-runtime.js';
+export { RuntimeFactory } from './runtime-factory.js';
+export { StreamWriter, StreamReader } from './streaming.js';
+export { BudgetGuard, BudgetExceededError, estimateCost } from './usage.js';
+export { DEFAULT_ROLE_CONFIG, loadRoleConfig, getModelConfig, validateApiKeys } from './config.js';
+
+export type { Runtime, RuntimeMessage, CompletionRequest, CompletionResponse, StreamEvent } from './runtime.js';
+export type { SwarmRole, ModelConfig, RoleConfig } from './config.js';
+export type { UsageRecord } from './usage.js';
+export type { TranscriptEntry } from './streaming.js';
+
+// Notion intake
+export { RealNotionClient } from './notion-client.js';
+export { IntakeWorker } from './intake-worker.js';
+export type { NotionClient, NotionTicket, NotionUpdateRequest } from './notion-client.js';
+export type { IntakeWorkerConfig, IntakeResult, IntakeWorkerState } from './intake-worker.js';
