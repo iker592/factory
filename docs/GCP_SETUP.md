@@ -34,7 +34,7 @@ Images are `us-east1-docker.pkg.dev/iker-factory/factory/<name>:<git-sha>` for `
 
 Shared env: `GCP_PROJECT_ID=iker-factory`, `GCP_REGION=us-east1`, `GCS_BUCKET=iker-factory-transcripts`. Run-ticket also sets `HF_MONTHLY_CAP_USD=50`.
 
-There is no `GITHUB_TOKEN` secret in this project. A sandbox clone cannot authenticate to GitHub until that credential exists.
+`GITHUB_TOKEN` is not in Secret Manager yet. The sandbox entrypoint reads that env var. See [Sandbox git credential](#sandbox-git-credential).
 
 ## Firestore documents
 
@@ -96,9 +96,23 @@ The claim and job start are still a stub in `packages/cli/src/intake.ts`. The sp
 
 **factory-sandbox** (one execution per DAG node):
 
-1. Clone the repo and make a worktree.
+1. Clone the repo and make a worktree. Authentication uses the `GITHUB_TOKEN` secret described below.
 2. Run boty and the checks.
 3. Write transcripts under `gs://iker-factory-transcripts`.
+
+## Sandbox git credential
+
+Forge still creates this secret. The sandbox entrypoint reads the env var `GITHUB_TOKEN` and passes it to git through an ephemeral `GIT_ASKPASS` helper. The token is not written into the remote URL, into git config, or into the entrypoint's output.
+
+Secret Manager name: `GITHUB_TOKEN`. Mount it on the `factory-sandbox` job as the env var `GITHUB_TOKEN`. The value is a fine-grained read-only personal access token with Contents: Read on the repository in `REPO_URL`.
+
+After the secret exists, grant `factory-sandbox` `roles/secretmanager.secretAccessor` on `GITHUB_TOKEN` and add it to the sandbox deploy:
+
+```bash
+--set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest,GITHUB_TOKEN=GITHUB_TOKEN:latest
+```
+
+The deploy workflow does not mount `GITHUB_TOKEN` yet, because the secret is not there and the deploy would fail.
 
 ## Smoke checks after the remaining steps
 
