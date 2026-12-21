@@ -20,7 +20,7 @@ COPY tsconfig.json ./
 
 # Build observability first, then UI
 RUN npm run build --workspace=packages/observability
-RUN npm run build --workspace=apps/ui
+RUN mkdir -p apps/ui/public && npm run build --workspace=apps/ui
 
 # Runtime stage
 FROM node:22-slim

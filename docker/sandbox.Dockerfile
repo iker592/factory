@@ -17,7 +17,7 @@ COPY packages/sdk/package.json ./packages/sdk/
 COPY packages/cli/package.json ./packages/cli/
 
 # Install dependencies
-RUN npm ci --workspace=packages/sdk --workspace=packages/cli --ignore-scripts
+RUN npm ci --include-workspace-root --workspace=packages/sdk --workspace=packages/cli --ignore-scripts
 
 # Copy source
 COPY packages/sdk ./packages/sdk
