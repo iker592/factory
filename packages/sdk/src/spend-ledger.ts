@@ -90,9 +90,21 @@ export class DocumentSpendLedger {
       if (callSnap.exists && readState(callSnap.data()) === 'settled') {
         return { ok: true, totalUsd, reservedUsd: 0 };
       }
-      if (totalUsd + input.estimateUsd > input.capUsd) {
+      // Ticket admission holds admit:{runId}. The first real call takes that hold
+      // in this same transaction so the estimate is not added twice.
+      const admitPath = spendCallPath(input.month, `admit:${input.runId}`);
+      let held = 0;
+      if (admitPath !== callPath) {
+        const admitSnap = await tx.get(admitPath);
+        if (readState(admitSnap.data()) === 'reserved') {
+          held = readNumber(admitSnap.data(), 'reservedUsd');
+        }
+      }
+      const delta = input.estimateUsd - held;
+      if (totalUsd + delta > input.capUsd) {
         return { ok: false, totalUsd };
       }
+      if (held > 0) tx.delete(admitPath);
       tx.set(callPath, {
         state: 'reserved',
         model: input.model,
@@ -102,10 +114,10 @@ export class DocumentSpendLedger {
         ts: input.updatedAt,
       });
       tx.set(monthPath, {
-        totalUsd: totalUsd + input.estimateUsd,
+        totalUsd: totalUsd + delta,
         updatedAt: input.updatedAt,
       });
-      return { ok: true, totalUsd: totalUsd + input.estimateUsd, reservedUsd: input.estimateUsd };
+      return { ok: true, totalUsd: totalUsd + delta, reservedUsd: input.estimateUsd };
     });
   }
 

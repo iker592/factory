@@ -40,7 +40,7 @@ export type TicketRunResult =
     };
 
 export async function runGuardedTicket(ticketId: string, deps: TicketRunDeps): Promise<TicketRunResult> {
-  const decision = await deps.guard.decide(deps.nextCall);
+  const decision = await deps.guard.admit(ticketId, deps.nextCall);
   if (!decision.allowed) {
     return {
       started: false,
@@ -60,7 +60,7 @@ export async function runGuardedTicket(ticketId: string, deps: TicketRunDeps): P
  * stoppedReason is budget_exceeded when the executor appends run_done.
  */
 export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promise<TicketRunResult> {
-  const decision = await deps.guard.decide(deps.nextCall);
+  const decision = await deps.guard.admit(ticketId, deps.nextCall);
   if (!decision.allowed) {
     return {
       started: false,
@@ -72,25 +72,29 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     };
   }
 
-  const execution = await new DagExecutor({
-    repoPath: deps.repoPath,
-    boardPath: deps.boardPath,
-    roleRuntimes: deps.roleRuntimes,
-    hfSpend: {
-      guard: deps.guard,
-      runId: ticketId,
-      nextCall: {
-        inputTokens: deps.nextCall.inputTokens,
-        outputTokens: deps.nextCall.outputTokens,
-        cachedInputTokens: deps.nextCall.cachedInputTokens,
+  try {
+    const execution = await new DagExecutor({
+      repoPath: deps.repoPath,
+      boardPath: deps.boardPath,
+      roleRuntimes: deps.roleRuntimes,
+      hfSpend: {
+        guard: deps.guard,
+        runId: ticketId,
+        nextCall: {
+          inputTokens: deps.nextCall.inputTokens,
+          outputTokens: deps.nextCall.outputTokens,
+          cachedInputTokens: deps.nextCall.cachedInputTokens,
+        },
       },
-    },
-  }).execute(deps.dag);
+    }).execute(deps.dag);
 
-  if (execution.stoppedReason === 'budget_exceeded') {
-    return { started: true, ticketId, stoppedReason: 'budget_exceeded' };
+    if (execution.stoppedReason === 'budget_exceeded') {
+      return { started: true, ticketId, stoppedReason: 'budget_exceeded' };
+    }
+    return { started: true, ticketId };
+  } finally {
+    await deps.guard.releaseCall(`admit:${ticketId}`);
   }
-  return { started: true, ticketId };
 }
 
 /** Builder, then verifier, then reviewer. Production uses this until a coordinator supplies a plan. */

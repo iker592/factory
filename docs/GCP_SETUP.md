@@ -89,9 +89,9 @@ The claim and job start are still a stub in `packages/cli/src/intake.ts`. The sp
 
 **factory-run-ticket**:
 
-1. Read the month total from `spend/{YYYY-MM}`.
-2. Price the next HF call from `packages/sdk/src/hf-prices.ts` (default 20,000 input and 1,500 output tokens on `Qwen/Qwen4-35B-A3B`, unless `HF_NEXT_MODEL` is set).
-3. If month-to-date plus that estimate would pass `HF_MONTHLY_CAP_USD` (default $50), log `budget_exceeded` and do not start the ticket.
+1. Price the next HF call from `packages/sdk/src/hf-prices.ts` (default 20,000 input and 1,500 output tokens on `Qwen/Qwen4-35B-A3B`, unless `HF_NEXT_MODEL` is set).
+2. In one transaction on `spend/{YYYY-MM}`, add that estimate to `totalUsd` and write `spend/{YYYY-MM}/calls/admit:{ticketId}`. If the sum would pass `HF_MONTHLY_CAP_USD` (default $50), the transaction writes nothing, the job logs `budget_exceeded`, and the ticket does not start. Two tickets that start together cannot both pass.
+3. The first model call takes that reservation in the same kind of transaction, so the estimate is not added twice.
 4. Otherwise build a `DagExecutor` with `hfSpend` set to that guard and run the ticket DAG (builder, then verifier, then reviewer, unless a caller supplies another DAG). Each `model_call` is priced. When the next call would pass the cap, the executor appends `run_done` with `reason: budget_exceeded` and does not start that call.
 
 **factory-sandbox** (one execution per DAG node):

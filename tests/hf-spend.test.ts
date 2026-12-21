@@ -199,6 +199,27 @@ describe('HF monthly spend guard', () => {
     });
   });
 
+  it('lets exactly one of two concurrent admissions through at the cap', async () => {
+    const db = new MemorySpendDb();
+    const guard = guardFor(db, 0.06);
+    const call = { model: QWEN, ...MILLION_IN };
+    const [first, second] = await Promise.all([
+      guard.admit('ticket-a', call),
+      guard.admit('ticket-b', call),
+    ]);
+    const decisions = [first, second];
+    const allowed = decisions.filter(decision => decision.allowed);
+    const denied = decisions.filter((decision): decision is Extract<typeof decision, { allowed: false }> => !decision.allowed);
+    expect(allowed).toHaveLength(1);
+    expect(denied.map(decision => decision.reason)).toEqual(['budget_exceeded']);
+    expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBe(0.06);
+    const callIds = [...db.docs.keys()]
+      .filter(path => path.includes('/calls/'))
+      .map(path => path.slice(path.lastIndexOf('/') + 1));
+    expect(callIds).toHaveLength(1);
+    expect(['admit:ticket-a', 'admit:ticket-b']).toContain(callIds[0]);
+  });
+
   it('starts a ticket when the next call fits', async () => {
     let started = false;
     const result = await runGuardedTicket('ticket-ok', {

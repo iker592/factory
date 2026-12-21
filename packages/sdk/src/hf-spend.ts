@@ -140,6 +140,21 @@ export class HfSpendGuard {
     return { ...HF_PRICES.defaultNextCall };
   }
 
+  /**
+   * Reserve this ticket's next-call estimate on spend/{YYYY-MM} inside one transaction.
+   * A second admission that would pass the cap is denied and writes nothing.
+   */
+  async admit(ticketId: string, call: PricedCall): Promise<SpendDecision> {
+    return this.beginCall({
+      callId: `admit:${ticketId}`,
+      runId: ticketId,
+      model: call.model,
+      inputTokens: call.inputTokens,
+      outputTokens: call.outputTokens,
+      cachedInputTokens: call.cachedInputTokens,
+    });
+  }
+
   async decide(call: PricedCall): Promise<SpendDecision> {
     const estimateUsd = priceModelCall(call.model, call);
     const month = utcMonthId(this.now());
