@@ -43,9 +43,13 @@ impl Default for LlmClient {
 
 impl LlmClient {
     pub fn new() -> Self {
-        Self {
-            http: Client::new(),
-        }
+        let http = Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { http }
     }
 
     pub async fn stream_completion<F>(
