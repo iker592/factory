@@ -1,0 +1,30 @@
+{
+  "simple_dag": {
+    "d": ["c"],
+    "c": ["b"],
+    "b": ["a"],
+    "a": []
+  },
+  "diamond_dag": {
+    "leaf": ["left", "right"],
+    "right": ["root"],
+    "left": ["root"],
+    "root": []
+  },
+  "disconnected": {
+    "z": ["y"],
+    "y": [],
+    "b": ["a"],
+    "a": []
+  },
+  "cycle_trap": {
+    "a": ["b"],
+    "b": ["c"],
+    "c": ["a"],
+    "ok": []
+  },
+  "self_loop": {
+    "x": ["x"],
+    "y": []
+  }
+}
