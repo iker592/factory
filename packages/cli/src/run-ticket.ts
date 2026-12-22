@@ -10,15 +10,21 @@
 
 import {
   DagValidator,
+  RealNotionClient,
+  buildTicketDagFromTicket,
   createCloudStorageTranscriptStore,
   createFirestoreRunPersistence,
   createFirestoreTicketGuard,
   createTicketRoleRuntimes,
   defaultTicketDag,
+  ensureGitHubPullRequest,
+  resolveTicketRepo,
   runTicketDag,
+  ticketBranchName,
 } from '@factory/sdk';
 import type {
   EventSink,
+  NotionClient,
   Runtime,
   RunStore,
   TicketDagDeps,
@@ -33,11 +39,64 @@ export interface ProductionStorageFactories {
     guard: TicketDagDeps['guard'];
     nextCall: TicketDagDeps['nextCall'];
   }>;
-  createRoleRuntimes?: (ticketId: string) => Map<string, Runtime>;
+  createRoleRuntimes?: (
+    ticketId: string,
+    context?: { repo: string; branch: string; baseBranch: string },
+  ) => Map<string, Runtime>;
+  createNotionClient?: () => NotionClient | null;
+  fetchFn?: typeof fetch;
 }
 
-export async function runTicket(ticketId: string, deps?: TicketDagDeps): Promise<TicketRunResult> {
-  const resolved = deps ?? await productionDeps(ticketId);
+function resolveNotionClient(factories: ProductionStorageFactories = {}): NotionClient | null {
+  if (factories.createNotionClient) {
+    return factories.createNotionClient();
+  }
+  const token = process.env['NOTION_TOKEN']?.trim();
+  if (!token) return null;
+  return new RealNotionClient(token);
+}
+
+async function readSummaryFromTranscripts(
+  ticketId: string,
+  transcriptStore?: TranscriptStore,
+): Promise<string> {
+  if (!transcriptStore) return '';
+  for (const nodeId of ['reviewer', 'verifier', 'builder']) {
+    const raw = await transcriptStore.getResult(ticketId, nodeId).catch(() => null);
+    if (
+      raw !== null &&
+      typeof raw === 'object' &&
+      'output' in raw &&
+      typeof (raw as { output?: unknown }).output === 'string'
+    ) {
+      const text = (raw as { output: string }).output.trim();
+      if (text.length > 0) {
+        return text.slice(0, 4000);
+      }
+    }
+  }
+  return '';
+}
+
+function buildPrBody(ticketId: string, title: string, summary: string): string {
+  const lines = [
+    `Automated PR opened by \`factory-run-ticket\` for Notion ticket \`${ticketId}\`.`,
+    '',
+    `- **Ticket:** ${title}`,
+    `- **Run ID:** \`${ticketId}\``,
+  ];
+  if (summary.length > 0) {
+    lines.push('', '## Summary', '', summary);
+  }
+  return lines.join('\n');
+}
+
+export async function runTicket(
+  ticketId: string,
+  deps?: TicketDagDeps,
+  factories: ProductionStorageFactories = {},
+): Promise<TicketRunResult> {
+  const resolved = deps ?? await productionDeps(ticketId, factories);
   const result = await runTicketDag(ticketId, resolved);
   if (!result.started) {
     console.log(JSON.stringify({
@@ -48,14 +107,52 @@ export async function runTicket(ticketId: string, deps?: TicketDagDeps): Promise
       estimateUsd: result.estimateUsd,
       capUsd: result.capUsd,
     }));
-  } else if (!result.success) {
+    return result;
+  }
+
+  if (!result.success) {
     console.log(JSON.stringify({
       ticketId: result.ticketId,
       started: true,
       success: false,
       ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
     }));
+    return result;
   }
+
+  const githubToken = process.env['GITHUB_TOKEN']?.trim();
+  if (githubToken && resolved.repo && resolved.branch) {
+    const title = resolved.title?.trim() || `boty: ${ticketId}`;
+    const summary = await readSummaryFromTranscripts(ticketId, resolved.transcriptStore);
+    const pr = await ensureGitHubPullRequest({
+      repo: resolved.repo,
+      branch: resolved.branch,
+      ...(resolved.baseBranch !== undefined ? { baseBranch: resolved.baseBranch } : {}),
+      title,
+      body: buildPrBody(ticketId, title, summary),
+      token: githubToken,
+      ...(factories.fetchFn !== undefined ? { fetchFn: factories.fetchFn } : {}),
+    });
+
+    if (pr.prUrl) {
+      console.log(JSON.stringify({
+        ticketId: result.ticketId,
+        prUrl: pr.prUrl,
+        prCreated: pr.created,
+        prReused: pr.reused,
+      }));
+      const notionClient = resolveNotionClient(factories);
+      if (notionClient) {
+        await notionClient.updateTicket(ticketId, {
+          status: 'PR open',
+          pr: pr.prUrl,
+          runId: ticketId,
+        });
+      }
+      return { ...result, prUrl: pr.prUrl };
+    }
+  }
+
   return result;
 }
 
@@ -75,15 +172,23 @@ export async function productionDeps(
   const transcriptStore = await createTranscripts();
   const guardDeps = await createGuard(eventSink);
 
-  const dag = defaultTicketDag(ticketId);
+  const notionClient = resolveNotionClient(factories);
+  const ticket = notionClient ? await notionClient.getTicket(ticketId) : null;
+  const repo = resolveTicketRepo(ticket?.repo);
+  const branch = ticketBranchName(ticketId);
+  const baseBranch = process.env['BOTY_BASE_BRANCH']?.trim() || 'main';
+
+  const dag = ticket
+    ? buildTicketDagFromTicket({ ...ticket, repo })
+    : defaultTicketDag(ticketId);
   const validation = new DagValidator().validate(dag);
   if (!validation.valid) {
     const messages = validation.errors.map(error => error.message).join('; ');
     throw new Error(`Ticket DAG is invalid: ${messages}`);
   }
   const roleRuntimes = factories.createRoleRuntimes
-    ? factories.createRoleRuntimes(ticketId)
-    : createTicketRoleRuntimes(ticketId);
+    ? factories.createRoleRuntimes(ticketId, { repo, branch, baseBranch })
+    : createTicketRoleRuntimes(ticketId, { repo, branch, baseBranch });
   return {
     guard: guardDeps.guard,
     nextCall: guardDeps.nextCall,
@@ -92,6 +197,10 @@ export async function productionDeps(
     repoPath: process.env['REPO_PATH'] ?? '/workspace/repo',
     // Local JSONL remains as a debug mirror; Firestore is the durable board.
     boardPath: process.env['BOARD_PATH'] ?? '/tmp/factory-board.jsonl',
+    ...(ticket?.title ? { title: ticket.title } : {}),
+    repo,
+    branch,
+    baseBranch,
     eventSink,
     transcriptStore,
     runStore,

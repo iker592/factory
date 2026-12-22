@@ -9,9 +9,14 @@ import {
   sanitizeK8sName,
 } from '../packages/sdk/src/gke-boty-runner.js';
 import {
+  buildTicketDagFromTicket,
   createTicketRoleRuntimes,
+  ensureGitHubPullRequest,
   readBotyExecutionMode,
+  resolveTicketRepo,
+  ticketBranchName,
 } from '../packages/sdk/src/ticket-runner.js';
+import { DagValidator } from '../packages/sdk/src/dag-validator.js';
 import { HfSpendGuard } from '../packages/sdk/src/hf-spend.js';
 import { DocumentSpendLedger, MemorySpendDb } from '../packages/sdk/src/spend-ledger.js';
 import { HF_PRICES } from '../packages/sdk/src/hf-prices.js';
@@ -116,6 +121,81 @@ describe('GKE boty job manifest & log parsing', () => {
     });
     expect(container?.resources.limits).toEqual(container?.resources.requests);
     expect(container?.env.find(e => e.name === 'BOTY_TASK')?.value).toBe('Fix the bug');
+    expect(container?.env.find(e => e.name === 'GITHUB_TOKEN')).toBeUndefined();
+    expect(container?.env.find(e => e.name === 'BOTY_REPO')).toBeUndefined();
+    expect(container?.args[0]).toBe(
+      'printf "%s" "$BOTY_TASK" > /sessions/task.md && exec boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md',
+    );
+  });
+
+  it('adds git workspace clone, GIT_ASKPASS, branch checkout, commit, and push when repo and branch are set', () => {
+    const cfg = resolveGkeBotyConfig({
+      namespace: 'boty',
+      hfSecretName: 'boty-secrets',
+    });
+    const manifest = buildBotyJobManifest(
+      'boty-t2-builder-deadbe',
+      {
+        ticketId: 'T-2',
+        role: 'builder',
+        task: 'Implement feature',
+        model: 'Qwen/Qwen4-35B-A3B:primeintellect',
+        repo: 'iker592/factory',
+        branch: 'boty/ticket-t-2',
+      },
+      cfg,
+    );
+
+    const container = manifest.spec.template.spec.containers[0];
+    expect(container).toBeDefined();
+    expect(container?.env.find(e => e.name === 'BOTY_REPO')?.value).toBe('iker592/factory');
+    expect(container?.env.find(e => e.name === 'BOTY_BRANCH')?.value).toBe('boty/ticket-t-2');
+    expect(container?.env.find(e => e.name === 'BOTY_BASE_BRANCH')?.value).toBe('main');
+    expect(container?.env.find(e => e.name === 'GITHUB_TOKEN')).toEqual({
+      name: 'GITHUB_TOKEN',
+      valueFrom: {
+        secretKeyRef: {
+          name: 'boty-secrets',
+          key: 'GITHUB_TOKEN',
+          optional: true,
+        },
+      },
+    });
+
+    const script = container?.args[0] ?? '';
+    expect(script).toContain('GIT_ASKPASS');
+    expect(script).toContain('git config --global user.name "boty[bot]"');
+    expect(script).toContain('git config --global user.email "boty@iker.factory"');
+    expect(script).toContain('git clone "https://github.com/${BOTY_REPO}.git" /workspace');
+    expect(script).not.toContain('https://${GITHUB_TOKEN}');
+    expect(script).toContain('git checkout -B "$BOTY_BRANCH" "origin/${BOTY_BRANCH}"');
+    expect(script).toContain('git checkout -b "$BOTY_BRANCH" "origin/${BOTY_BASE_BRANCH}"');
+    expect(script).toContain('boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md');
+    expect(script).toContain('git commit -m "boty: ${BOTY_TICKET_ID} (${BOTY_ROLE})"');
+    expect(script).toContain('git push -u origin "$BOTY_BRANCH"');
+  });
+
+  it('respects custom baseBranch and githubSecretName in buildBotyJobManifest', () => {
+    const cfg = resolveGkeBotyConfig({ hfSecretName: 'boty-secrets' });
+    const manifest = buildBotyJobManifest(
+      'boty-t3-verifier-112233',
+      {
+        ticketId: 'T-3',
+        role: 'verifier',
+        task: 'Verify feature',
+        repo: 'iker592/factory',
+        branch: 'boty/ticket-t-3',
+        baseBranch: 'develop',
+        githubSecretName: 'custom-gh-secret',
+      },
+      cfg,
+    );
+
+    const container = manifest.spec.template.spec.containers[0];
+    expect(container?.env.find(e => e.name === 'BOTY_BASE_BRANCH')?.value).toBe('develop');
+    expect(container?.env.find(e => e.name === 'GITHUB_TOKEN')?.valueFrom?.secretKeyRef.name).toBe(
+      'custom-gh-secret',
+    );
   });
 
   it('parses JSONL KernelEvent stdout into output, usage, and metadata', () => {
@@ -372,17 +452,66 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     expect(readBotyExecutionMode({ BOTY_EXECUTION_MODE: ' GKE ' })).toBe('gke');
   });
 
-  it('createTicketRoleRuntimes creates GkeBotyRuntime instances in gke mode', () => {
-    const runner = new GkeBotyRunner({ clusterEndpoint: 'https://gke.test.local' });
+  it('createTicketRoleRuntimes creates GkeBotyRuntime instances with providerSuffix and repo/branch in gke mode', async () => {
+    const submittedManifests: Array<{
+      spec: { template: { spec: { containers: Array<{ env: Array<{ name: string; value?: string }> }> } } };
+    }> = [];
+
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        submittedManifests.push(
+          JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as (typeof submittedManifests)[number],
+        );
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        return Promise.resolve(jsonResponse({ status: { succeeded: 1 } }));
+      }
+      if (method === 'GET' && url.includes('/pods?labelSelector=')) {
+        return Promise.resolve(jsonResponse({ items: [] }));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
     const runtimes = createTicketRoleRuntimes('ticket-gke', {
       executionMode: 'gke',
       gkeRunner: runner,
+      repo: 'iker592/factory',
+      branch: 'boty/ticket-ticket-gke',
     });
 
     expect(runtimes.get('builder')).toBeInstanceOf(GkeBotyRuntime);
     expect(runtimes.get('verifier')).toBeInstanceOf(GkeBotyRuntime);
     expect(runtimes.get('reviewer')).toBeInstanceOf(GkeBotyRuntime);
     expect(runtimes.get('builder')?.getName()).toBe('gke-boty');
+    // getModel() stays un-suffixed so HfSpendGuard priceModelCall() matches HF_PRICES.models
+    expect(runtimes.get('builder')?.getModel()).toBe('Qwen/Qwen4-35B-A3B');
+    expect(runtimes.get('reviewer')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
+
+    await runtimes.get('builder')?.complete({ messages: [{ role: 'user', content: 'build' }] });
+    await runtimes.get('reviewer')?.complete({ messages: [{ role: 'user', content: 'review' }] });
+
+    const builderEnv = submittedManifests[0]?.spec.template.spec.containers[0]?.env ?? [];
+    const builderCfg = JSON.parse(builderEnv.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
+      model?: string;
+    };
+    expect(builderCfg.model).toBe('Qwen/Qwen4-35B-A3B:primeintellect');
+    expect(builderEnv.find(e => e.name === 'BOTY_REPO')?.value).toBe('iker592/factory');
+    expect(builderEnv.find(e => e.name === 'BOTY_BRANCH')?.value).toBe('boty/ticket-ticket-gke');
+
+    const reviewerEnv = submittedManifests[1]?.spec.template.spec.containers[0]?.env ?? [];
+    const reviewerCfg = JSON.parse(reviewerEnv.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
+      model?: string;
+    };
+    expect(reviewerCfg.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017:cohere');
   });
 
   it('runs a full ticket DAG via productionDeps when BOTY_EXECUTION_MODE=gke', async () => {
@@ -484,5 +613,146 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
       process.env = originalEnv;
       await fs.rm(testDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Notion ticket DAG & GitHub PR creation helpers', () => {
+  it('normalizes ticket repo names and builds deterministic branch names', () => {
+    expect(resolveTicketRepo(undefined)).toBe('iker592/factory');
+    expect(resolveTicketRepo('')).toBe('iker592/factory');
+    expect(resolveTicketRepo('not-a-valid-repo')).toBe('iker592/factory');
+    expect(resolveTicketRepo('iker592/factory')).toBe('iker592/factory');
+    expect(resolveTicketRepo('https://github.com/iker592/factory.git')).toBe('iker592/factory');
+    expect(ticketBranchName('34a875ba-9997-810e-a7fa-e5e7ef63022a')).toBe(
+      'boty/ticket-34a875ba-9997-810e-a7fa-e5e7ef63',
+    );
+  });
+
+  it('builds a valid DAG from a real Notion ticket', () => {
+    const dag = buildTicketDagFromTicket({
+      id: '34a875ba-9997-810e-a7fa-e5e7ef63022a',
+      title: 'Add healthcheck endpoint',
+      description: 'Return 200 OK JSON on /healthz with unit test.',
+      repo: 'iker592/factory',
+    });
+
+    const validation = new DagValidator().validate(dag);
+    expect(validation.valid).toBe(true);
+    expect(dag.nodes.map(n => n.id)).toEqual(['builder', 'verifier', 'reviewer']);
+    expect(dag.nodes[0]?.task).toContain('Add healthcheck endpoint');
+    expect(dag.nodes[0]?.task).toContain('Return 200 OK JSON on /healthz with unit test.');
+    expect(dag.nodes[1]?.task).toContain('Verify Ticket');
+    expect(dag.nodes[2]?.task).toContain('Lightweight review');
+  });
+
+  it('skips PR creation when branch does not exist or has no commits ahead', async () => {
+    const notFoundFetch = vi.fn((): Promise<Response> =>
+      Promise.resolve(textResponse('Not Found', 404)),
+    );
+    const missing = await ensureGitHubPullRequest({
+      repo: 'iker592/factory',
+      branch: 'boty/ticket-missing',
+      title: 'Missing branch',
+      body: 'body',
+      token: 'ghp_test',
+      fetchFn: notFoundFetch,
+    });
+    expect(missing).toEqual({
+      created: false,
+      reused: false,
+      skippedReason: 'branch_not_found',
+    });
+
+    const zeroAheadFetch = vi.fn((): Promise<Response> =>
+      Promise.resolve(jsonResponse({ ahead_by: 0 })),
+    );
+    const noCommits = await ensureGitHubPullRequest({
+      repo: 'iker592/factory',
+      branch: 'boty/ticket-empty',
+      title: 'No commits',
+      body: 'body',
+      token: 'ghp_test',
+      fetchFn: zeroAheadFetch,
+    });
+    expect(noCommits).toEqual({
+      created: false,
+      reused: false,
+      skippedReason: 'no_commits_ahead',
+    });
+  });
+
+  it('reuses an existing open PR for the head branch', async () => {
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/compare/')) {
+        return Promise.resolve(jsonResponse({ ahead_by: 2 }));
+      }
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return Promise.resolve(
+          jsonResponse([{ html_url: 'https://github.com/iker592/factory/pull/42', number: 42 }]),
+        );
+      }
+      return Promise.resolve(textResponse('unexpected POST', 500));
+    });
+
+    const res = await ensureGitHubPullRequest({
+      repo: 'iker592/factory',
+      branch: 'boty/ticket-abc',
+      title: 'Existing PR',
+      body: 'Summary',
+      token: 'ghp_test',
+      fetchFn,
+    });
+
+    expect(res).toEqual({
+      created: false,
+      reused: true,
+      prUrl: 'https://github.com/iker592/factory/pull/42',
+      prNumber: 42,
+    });
+  });
+
+  it('creates a new GitHub PR when commits are ahead and no open PR exists', async () => {
+    let postBody: Record<string, unknown> | undefined;
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/compare/')) {
+        return Promise.resolve(jsonResponse({ ahead_by: 1 }));
+      }
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (method === 'POST' && url === 'https://api.github.com/repos/iker592/factory/pulls') {
+        postBody = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
+        return Promise.resolve(
+          jsonResponse({ html_url: 'https://github.com/iker592/factory/pull/99', number: 99 }, 201),
+        );
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const res = await ensureGitHubPullRequest({
+      repo: 'iker592/factory',
+      branch: 'boty/ticket-xyz',
+      title: 'Fix wiring',
+      body: 'PR body',
+      token: 'ghp_test',
+      fetchFn,
+    });
+
+    expect(res).toEqual({
+      created: true,
+      reused: false,
+      prUrl: 'https://github.com/iker592/factory/pull/99',
+      prNumber: 99,
+    });
+    expect(postBody).toEqual({
+      title: 'Fix wiring',
+      head: 'boty/ticket-xyz',
+      base: 'main',
+      body: 'PR body',
+    });
   });
 });

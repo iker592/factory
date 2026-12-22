@@ -53,9 +53,14 @@ export {
   wouldPassCap,
 } from './hf-spend.js';
 export {
+  DEFAULT_TICKET_REPO,
   runGuardedTicket,
   runTicketDag,
   defaultTicketDag,
+  buildTicketDagFromTicket,
+  resolveTicketRepo,
+  ticketBranchName,
+  ensureGitHubPullRequest,
   createFirestoreTicketGuard,
   resolveRunRepo,
   readBotyExecutionMode,
@@ -102,9 +107,12 @@ export type { PricedCall, SpendDecision, ModelCallEvent, ModelCallEventData } fr
 export type {
   TicketRunDeps,
   TicketDagDeps,
+  TicketDagSource,
   TicketRunResult,
   BotyExecutionMode,
   CreateTicketRoleRuntimesOptions,
+  EnsureGitHubPrInput,
+  EnsureGitHubPrResult,
 } from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';
 

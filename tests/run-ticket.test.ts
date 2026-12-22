@@ -12,6 +12,8 @@ import {
 } from '../packages/cli/src/run-ticket.js';
 import { defaultTicketDag } from '../packages/sdk/src/ticket-runner.js';
 import type { TicketRunResult } from '../packages/sdk/src/ticket-runner.js';
+import { RealNotionClient } from '../packages/sdk/src/notion-client.js';
+import type { NotionClient, NotionTicket, NotionUpdateRequest } from '../packages/sdk/src/notion-client.js';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -234,6 +236,146 @@ describe('productionDeps Firestore/GCS wiring', () => {
       expect(createGuard).toHaveBeenCalledOnce();
     } finally {
       process.env = originalEnv;
+    }
+  });
+
+  it('fetches Notion ticket, builds real DAG, creates GitHub PR, and updates Notion', async () => {
+    const testDir = join(tmpdir(), `run-ticket-pr-${randomBytes(4).toString('hex')}`);
+    await fs.mkdir(testDir, { recursive: true });
+
+    const originalEnv = process.env;
+    process.env = {
+      ...originalEnv,
+      GITHUB_TOKEN: 'ghp_fake_token',
+      BOARD_PATH: join(testDir, 'board.jsonl'),
+      REPO_PATH: testDir,
+    };
+
+    const ticket: NotionTicket = {
+      id: 'notion-page-123',
+      title: 'Add /ping helper',
+      repo: 'iker592/factory',
+      description: 'Export ping() returning "pong" with a unit test.',
+      type: 'feature',
+      priority: 'P2',
+      status: 'New',
+      source: 'iker',
+      created: '2026-12-22T00:00:00.000Z',
+    };
+
+    const updates: Array<{ id: string; update: NotionUpdateRequest }> = [];
+    const notionClient: NotionClient = {
+      queryNewTickets: () => Promise.resolve([]),
+      getTicket: id => Promise.resolve(id === ticket.id ? ticket : null),
+      updateTicket: (id, update) => {
+        updates.push({ id, update });
+        return Promise.resolve();
+      },
+    };
+
+    let capturedContext: { repo: string; branch: string; baseBranch: string } | undefined;
+    const githubFetch = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/compare/main...boty/ticket-notion-page-123')) {
+        return Promise.resolve(new Response(JSON.stringify({ ahead_by: 1 }), { status: 200 }));
+      }
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+      }
+      if (method === 'POST' && url === 'https://api.github.com/repos/iker592/factory/pulls') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ html_url: 'https://github.com/iker592/factory/pull/77', number: 77 }),
+            { status: 201 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('not found', { status: 404 }));
+    });
+
+    const runs = new MemoryRuns();
+    const events = new MemoryEvents();
+    const transcripts = new MemoryTranscripts();
+
+    try {
+      const result = await runTicket('notion-page-123', undefined, {
+        createRunPersistence: () => Promise.resolve({ eventSink: events, runStore: runs }),
+        createTranscriptStore: () => Promise.resolve(transcripts),
+        createGuard: () => Promise.resolve({
+          guard: new HfSpendGuard(new DocumentSpendLedger(new MemorySpendDb()), {
+            capUsd: 50,
+            events,
+          }),
+          nextCall: { model: QWEN, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0 },
+        }),
+        createRoleRuntimes: (_id, context) => {
+          capturedContext = context;
+          return new Map([
+            ['builder', new OkRuntime()],
+            ['verifier', new OkRuntime()],
+            ['reviewer', new OkRuntime()],
+          ]);
+        },
+        createNotionClient: () => notionClient,
+        fetchFn: githubFetch,
+      });
+
+      expect(result).toEqual({
+        started: true,
+        ticketId: 'notion-page-123',
+        success: true,
+        prUrl: 'https://github.com/iker592/factory/pull/77',
+      });
+      expect(capturedContext).toEqual({
+        repo: 'iker592/factory',
+        branch: 'boty/ticket-notion-page-123',
+        baseBranch: 'main',
+      });
+      expect(runs.runs.get('notion-page-123')?.title).toBe('Add /ping helper');
+      expect(runs.runs.get('notion-page-123')?.repo).toBe('iker592/factory');
+      expect(updates).toEqual([
+        {
+          id: 'notion-page-123',
+          update: {
+            status: 'PR open',
+            pr: 'https://github.com/iker592/factory/pull/77',
+            runId: 'notion-page-123',
+          },
+        },
+      ]);
+    } finally {
+      process.env = originalEnv;
+      await fs.rm(testDir, { recursive: true, force: true });
+    }
+  });
+
+  it('RealNotionClient works with NOTION_TOKEN only and joins multi-fragment rich_text', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: 'page-1',
+            properties: {
+              Title: { title: [{ plain_text: 'Fix ' }, { plain_text: 'bug' }] },
+              Description: { rich_text: [{ plain_text: 'Run ' }, { plain_text: 'npm test' }] },
+              Repo: { rich_text: [{ plain_text: 'iker592/factory' }] },
+            },
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+
+    try {
+      const client = new RealNotionClient('secret_token');
+      const ticket = await client.getTicket('page-1');
+      expect(ticket?.title).toBe('Fix bug');
+      expect(ticket?.description).toBe('Run npm test');
+      expect(ticket?.repo).toBe('iker592/factory');
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

@@ -106,8 +106,8 @@ jobs:
             --max-retries=0 \
             --task-timeout=168h \
             --command=/run-ticket-entrypoint.sh \
-            --set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest,CLAUDE_CODE_OAUTH_TOKEN=CLAUDE_CODE_OAUTH_TOKEN:latest,NOTION_TOKEN=NOTION_TOKEN:latest \
-            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts,HF_MONTHLY_CAP_USD=50,BOTY_KERNEL_IMAGE=${{ env.BOTY_KERNEL_IMAGE }}
+            --set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest,CLAUDE_CODE_OAUTH_TOKEN=CLAUDE_CODE_OAUTH_TOKEN:latest,NOTION_TOKEN=NOTION_TOKEN:latest,GITHUB_TOKEN=GITHUB_TOKEN:latest \
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts,HF_MONTHLY_CAP_USD=50,BOTY_KERNEL_IMAGE=${{ env.BOTY_KERNEL_IMAGE }},BOTY_EXECUTION_MODE=gke,GKE_CLUSTER_NAME=boty-cluster,GKE_NAMESPACE=boty,GKE_HF_SECRET_NAME=boty-secrets
 
       - name: Deploy UI service
         run: |
