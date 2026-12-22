@@ -3,6 +3,9 @@ name: Claude Code Review
 # Runs Claude `/code-review` on pull requests via anthropics/claude-code-action@v1.
 # Requires the CLAUDE_CODE_OAUTH_TOKEN repository secret (claude setup-token).
 # Does not touch deploy.yml or GCP resources.
+#
+# Note: anthropics/claude-code-action@v1 skips PRs that modify this workflow file
+# itself until the change is merged to the default branch (workflow-validation).
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -39,5 +42,15 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
           plugins: "code-review@claude-plugins-official"
+          # Plugin skill: /code-review:code-review --comment <owner/repo/pull/N>
+          # (matches code-review@claude-plugins-official commands/code-review.md)
           prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
-          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
+          # Plugin frontmatter lists gh + inline-comment tools, but the Action only
+          # pre-approves what --allowedTools names. Without these Bash(gh …) grants,
+          # the skill cannot read the PR or post comments and exits green with zero
+          # comments (see run 50936734066: num_turns=3, permission_denials=0).
+          # Read/Grep/Glob cover local file inspection the agents also need.
+          claude_args: >-
+            --allowedTools "Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh pr review:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh search:*),Bash(gh api:*),mcp__github_inline_comment__create_inline_comment,Read,Grep,Glob"
+          # Surface Claude's full tool/transcript output in Actions logs for debugging.
+          show_full_output: true
