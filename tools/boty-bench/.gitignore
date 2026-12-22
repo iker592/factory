@@ -9,3 +9,4 @@ dist/
 .venv/
 venv/
 boty-bench-results/
+!tasks/03-log-parser/workspace/access.log
