@@ -19,9 +19,11 @@ export interface RunSummaryDoc {
 
 /**
  * Writes the run summary document at runs/{runId}.
+ * Partial patches merge (Firestore `{ merge: true }`); callers must not
+ * rewrite `createdAt` on finish — only set it when the run starts.
  */
 export interface RunStore {
-  upsertRun(runId: string, data: RunSummaryDoc): Promise<void>;
+  upsertRun(runId: string, data: Partial<RunSummaryDoc>): Promise<void>;
 }
 
 // Type-only imports to avoid requiring these at runtime
@@ -79,7 +81,7 @@ export class FirestoreEventSink implements EventSink {
 export class FirestoreRunStore implements RunStore {
   constructor(private readonly db: Firestore) {}
 
-  async upsertRun(runId: string, data: RunSummaryDoc): Promise<void> {
+  async upsertRun(runId: string, data: Partial<RunSummaryDoc>): Promise<void> {
     await this.db.collection('runs').doc(runId).set(data, { merge: true });
   }
 }

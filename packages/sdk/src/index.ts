@@ -52,7 +52,13 @@ export {
   utcMonthId,
   wouldPassCap,
 } from './hf-spend.js';
-export { runGuardedTicket, runTicketDag, defaultTicketDag, createFirestoreTicketGuard } from './ticket-runner.js';
+export {
+  runGuardedTicket,
+  runTicketDag,
+  defaultTicketDag,
+  createFirestoreTicketGuard,
+  resolveRunRepo,
+} from './ticket-runner.js';
 export { createFirestoreSpendLedger } from './spend-firestore.js';
 export {
   FirestoreEventSink,
@@ -65,7 +71,7 @@ export {
 } from './storage-gcp.js';
 export type { RunStore, RunSummaryDoc, RunStatus } from './storage-gcp.js';
 export type { BoardEvent as StorageBoardEvent, EventSink, TranscriptStore, StreamChunk } from './storage.js';
-export type { PricedCall, SpendDecision } from './hf-spend.js';
+export type { PricedCall, SpendDecision, ModelCallEvent, ModelCallEventData } from './hf-spend.js';
 export type { TicketRunDeps, TicketDagDeps, TicketRunResult } from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';
 

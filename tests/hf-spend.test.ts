@@ -132,10 +132,16 @@ describe('HF monthly spend guard', () => {
     expect(events.events.filter(event => event.kind === 'model_call')).toHaveLength(1);
     expect(events.events[0]).toMatchObject({
       kind: 'model_call',
-      model: QWEN,
-      costUsd: 0.06,
       runId: 'run-1',
       seq: 1,
+      data: {
+        model: QWEN,
+        callId: 'call-1',
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        usd: 0.06,
+      },
     });
 
     const month = db.docs.get(spendMonthPath('2026-12'));

@@ -306,6 +306,7 @@ export class DagExecutor {
             callId,
             runId: spend.runId,
             seq: control.seq,
+            nodeId: node.id,
             model: runtime.getModel(),
             inputTokens: usage.promptTokens,
             outputTokens: usage.completionTokens,
@@ -317,12 +318,13 @@ export class DagExecutor {
             type: 'model_call',
             nodeId: node.id,
             data: {
+              nodeId: node.id,
               model: runtime.getModel(),
               callId,
-              costUsd: finished.costUsd,
               inputTokens: usage.promptTokens,
               outputTokens: usage.completionTokens,
               cachedInputTokens: usage.cachedTokens ?? 0,
+              usd: finished.costUsd,
             },
           });
         }
