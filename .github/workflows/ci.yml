@@ -76,3 +76,14 @@ jobs:
       
       - name: Test (pytest)
         run: pytest -v
+
+  build-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build images
+        run: |
+          docker build -f docker/sandbox.Dockerfile -t factory-sandbox:ci .
+          docker build -f docker/runner.Dockerfile -t factory-runner:ci .
+          docker build -f docker/ui.Dockerfile -t factory-ui:ci .
