@@ -1,0 +1,605 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+use crate::bash::{clamp_timeout_s, run_bash, BashRequest};
+use crate::config::{ApiMode, RunConfig};
+use crate::events::KernelEvent;
+use crate::llm::{LlmClient, LlmError};
+use crate::pricing::calculate_cost_usd;
+use crate::transcript::{Message, SyncOutcome, TranscriptError, TranscriptStore};
+
+pub const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("../prompts/system.md");
+
+pub fn render_system_prompt(transcript_path: &Path) -> String {
+    SYSTEM_PROMPT_TEMPLATE.replace("{transcript_path}", &transcript_path.display().to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunMeta {
+    pub session_id: String,
+    pub model: String,
+    pub api_mode: ApiMode,
+    pub turns: u32,
+    pub total_input_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: f64,
+    pub elapsed_s: f64,
+    pub status: String,
+    pub stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOutput {
+    pub meta: RunMeta,
+    pub final_response: String,
+    pub result_path: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("transcript error: {0}")]
+    Transcript(#[from] TranscriptError),
+    #[error("LLM error: {0}")]
+    Llm(#[from] LlmError),
+}
+
+#[derive(Debug, Deserialize)]
+struct BashToolArgs {
+    command: String,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+}
+
+pub struct MeterSnapshot {
+    pub turn: u32,
+    pub context_tokens: u64,
+    pub context_window: Option<u64>,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub elapsed_s: f64,
+}
+
+pub fn format_meter_line(m: &MeterSnapshot) -> String {
+    let ctx = match m.context_window {
+        Some(win) => format!("{}/{win}", m.context_tokens),
+        None => format!("{}", m.context_tokens),
+    };
+    format!(
+        "[meter] turn={} ctx={ctx} in={} cached={} out={} cost=${:.6} elapsed={:.1}s",
+        m.turn, m.input_tokens, m.cached_tokens, m.output_tokens, m.cost_usd, m.elapsed_s
+    )
+}
+
+pub struct Kernel {
+    llm: LlmClient,
+}
+
+impl Default for Kernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Kernel {
+    pub fn new() -> Self {
+        Self {
+            llm: LlmClient::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_task<E>(
+        &self,
+        session_id: impl Into<String>,
+        session_dir: &Path,
+        workdir: &Path,
+        config: &RunConfig,
+        user_task: &str,
+        cancel: CancellationToken,
+        on_event: E,
+    ) -> Result<RunOutput, KernelError>
+    where
+        E: Fn(KernelEvent) + Send + Sync + 'static,
+    {
+        let on_event = Arc::new(on_event);
+        let session_id = session_id.into();
+        let started = Instant::now();
+
+        let state_dir = session_dir.join(".state");
+        let log_dir = session_dir.join("log");
+        let outputs_dir = log_dir.join("outputs");
+        std::fs::create_dir_all(&state_dir)?;
+        std::fs::create_dir_all(&outputs_dir)?;
+
+        let meta_path = state_dir.join("meta.json");
+        let result_path = log_dir.join("result.md");
+
+        let mut store = TranscriptStore::new(session_dir)?;
+        let mut messages = match store.load_existing()? {
+            Some(existing) => existing,
+            None => vec![Message::system(render_system_prompt(
+                store.transcript_path(),
+            ))],
+        };
+
+        messages.push(Message::user(user_task));
+        store.persist_good(&messages)?;
+
+        let mut meta = load_or_init_meta(&meta_path, &session_id, config);
+        meta.status = "running".to_string();
+        meta.stop_reason = None;
+        write_meta(&meta_path, &meta)?;
+
+        let mut last_assistant_text = String::new();
+
+        loop {
+            if cancel.is_cancelled() {
+                return finish_run(
+                    &meta_path,
+                    &result_path,
+                    &mut meta,
+                    started,
+                    "cancelled",
+                    "cancelled",
+                    &last_assistant_text,
+                    &on_event,
+                );
+            }
+
+            if meta.turns >= config.max_turns {
+                return finish_run(
+                    &meta_path,
+                    &result_path,
+                    &mut meta,
+                    started,
+                    "stopped",
+                    "max_turns",
+                    &last_assistant_text,
+                    &on_event,
+                );
+            }
+
+            if let Some(cap) = config.max_cost_usd {
+                if meta.total_cost_usd >= cap {
+                    return finish_run(
+                        &meta_path,
+                        &result_path,
+                        &mut meta,
+                        started,
+                        "stopped",
+                        "max_cost_usd",
+                        &last_assistant_text,
+                        &on_event,
+                    );
+                }
+            }
+
+            let turn = meta.turns + 1;
+
+            let edited_info = match store.sync_before_llm_call(&mut messages)? {
+                SyncOutcome::Unchanged => None,
+                SyncOutcome::Adopted {
+                    previous_sha256,
+                    new_sha256,
+                    message_count,
+                } => {
+                    on_event(KernelEvent::TranscriptEdited {
+                        turn,
+                        previous_sha256: previous_sha256.clone(),
+                        new_sha256: new_sha256.clone(),
+                        message_count,
+                        reverted: false,
+                        reason: None,
+                    });
+                    Some((previous_sha256, new_sha256))
+                }
+                SyncOutcome::RevertedInvalid {
+                    previous_sha256,
+                    bad_sha256,
+                    reason,
+                } => {
+                    on_event(KernelEvent::TranscriptEdited {
+                        turn,
+                        previous_sha256,
+                        new_sha256: bad_sha256,
+                        message_count: messages.len(),
+                        reverted: true,
+                        reason: Some(reason.clone()),
+                    });
+                    messages.push(Message::user(format!(
+                        "[kernel] Invalid edit to transcript.json ({reason}). Reverted to .state/transcript.last_good.json. Please continue."
+                    )));
+                    store.persist_good(&messages)?;
+                    None
+                }
+            };
+
+            let resp = match self
+                .call_llm_with_stream(config, &messages, turn, cancel.clone(), &on_event)
+                .await
+            {
+                Ok(r) => r,
+                Err(LlmError::ProviderRejected { status, body }) if edited_info.is_some() => {
+                    let (prev_sha, bad_sha) = edited_info.unwrap_or_default();
+                    let reason =
+                        format!("provider rejected edited transcript (HTTP {status}): {body}");
+                    messages = store.revert_to_last_good()?;
+                    on_event(KernelEvent::TranscriptEdited {
+                        turn,
+                        previous_sha256: prev_sha,
+                        new_sha256: bad_sha,
+                        message_count: messages.len(),
+                        reverted: true,
+                        reason: Some(reason.clone()),
+                    });
+                    messages.push(Message::user(format!(
+                        "[kernel] {reason}. Reverted to .state/transcript.last_good.json. Please continue."
+                    )));
+                    store.persist_good(&messages)?;
+
+                    match self
+                        .call_llm_with_stream(config, &messages, turn, cancel.clone(), &on_event)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(LlmError::Cancelled) => {
+                            return finish_run(
+                                &meta_path,
+                                &result_path,
+                                &mut meta,
+                                started,
+                                "cancelled",
+                                "cancelled",
+                                &last_assistant_text,
+                                &on_event,
+                            );
+                        }
+                        Err(err) => {
+                            return fail_run(&meta_path, &mut meta, started, err, &on_event);
+                        }
+                    }
+                }
+                Err(LlmError::Cancelled) => {
+                    return finish_run(
+                        &meta_path,
+                        &result_path,
+                        &mut meta,
+                        started,
+                        "cancelled",
+                        "cancelled",
+                        &last_assistant_text,
+                        &on_event,
+                    );
+                }
+                Err(err) => {
+                    return fail_run(&meta_path, &mut meta, started, err, &on_event);
+                }
+            };
+
+            meta.turns = turn;
+            meta.total_input_tokens += resp.usage.input_tokens;
+            meta.total_cached_tokens += resp.usage.cached_tokens;
+            meta.total_output_tokens += resp.usage.output_tokens;
+            meta.total_cost_usd += calculate_cost_usd(&config.model, resp.usage, config.pricing);
+            meta.elapsed_s = started.elapsed().as_secs_f64();
+
+            if let Some(text) = &resp.content {
+                last_assistant_text = text.clone();
+            }
+
+            messages.push(Message::assistant(
+                resp.content.clone(),
+                if resp.tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(resp.tool_calls.clone())
+                },
+            ));
+
+            let meter = MeterSnapshot {
+                turn,
+                context_tokens: resp.usage.input_tokens,
+                context_window: config.context_window,
+                input_tokens: meta.total_input_tokens,
+                cached_tokens: meta.total_cached_tokens,
+                output_tokens: meta.total_output_tokens,
+                cost_usd: meta.total_cost_usd,
+                elapsed_s: meta.elapsed_s,
+            };
+            let meter_line = format_meter_line(&meter);
+
+            on_event(KernelEvent::Meter {
+                turn,
+                context_tokens: resp.usage.input_tokens,
+                context_window: config.context_window,
+                input_tokens: meta.total_input_tokens,
+                cached_tokens: meta.total_cached_tokens,
+                output_tokens: meta.total_output_tokens,
+                cost_usd: meta.total_cost_usd,
+                elapsed_s: meta.elapsed_s,
+                line: meter_line.clone(),
+            });
+
+            if resp.tool_calls.is_empty() {
+                store.persist_good(&messages)?;
+                return finish_run(
+                    &meta_path,
+                    &result_path,
+                    &mut meta,
+                    started,
+                    "completed",
+                    "completed",
+                    &last_assistant_text,
+                    &on_event,
+                );
+            }
+
+            // Persist transcript before running bash so commands inspecting
+            // `{transcript_path}` see the up-to-date conversation.
+            store.persist_good(&messages)?;
+
+            let mut was_cancelled = false;
+            let mut tool_messages = Vec::with_capacity(resp.tool_calls.len());
+
+            for tc in &resp.tool_calls {
+                if tc.function.name != "bash" {
+                    tool_messages.push(Message::tool(
+                        tc.id.clone(),
+                        tc.function.name.clone(),
+                        format!(
+                            "[kernel] unknown tool '{}'; only 'bash' is available",
+                            tc.function.name
+                        ),
+                    ));
+                    continue;
+                }
+
+                let parsed_args: Result<BashToolArgs, _> =
+                    serde_json::from_str(&tc.function.arguments);
+                let args = match parsed_args {
+                    Ok(a) => a,
+                    Err(e) => {
+                        tool_messages.push(Message::tool(
+                            tc.id.clone(),
+                            "bash",
+                            format!("[kernel] invalid bash tool arguments: {e}"),
+                        ));
+                        continue;
+                    }
+                };
+
+                let effective_timeout = clamp_timeout_s(args.timeout_s, config.default_timeout_s);
+                on_event(KernelEvent::ToolStart {
+                    turn,
+                    call_id: tc.id.clone(),
+                    tool: "bash".to_string(),
+                    command: args.command.clone(),
+                    timeout_s: effective_timeout,
+                });
+
+                let event_cb = Arc::clone(&on_event);
+                let call_id_for_cb = tc.id.clone();
+                let bash_res = run_bash(
+                    BashRequest {
+                        call_id: tc.id.clone(),
+                        turn,
+                        command: args.command,
+                        timeout_s: Some(effective_timeout),
+                    },
+                    workdir,
+                    session_dir,
+                    config.default_timeout_s,
+                    config.max_output_bytes,
+                    cancel.clone(),
+                    move |stream, chunk| {
+                        event_cb(KernelEvent::ToolOutput {
+                            turn,
+                            call_id: call_id_for_cb.clone(),
+                            stream: stream.to_string(),
+                            chunk: chunk.to_string(),
+                        });
+                    },
+                )
+                .await?;
+
+                on_event(KernelEvent::ToolEnd {
+                    turn,
+                    call_id: tc.id.clone(),
+                    exit_code: bash_res.exit_code,
+                    timed_out: bash_res.timed_out,
+                    cancelled: bash_res.cancelled,
+                    truncated: bash_res.truncated,
+                    output_path: bash_res
+                        .output_path
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
+                    duration_ms: bash_res.duration_ms,
+                });
+
+                if bash_res.cancelled {
+                    was_cancelled = true;
+                }
+
+                tool_messages.push(Message::tool(
+                    tc.id.clone(),
+                    "bash",
+                    bash_res.formatted_output,
+                ));
+            }
+
+            if let Some(last) = tool_messages.last_mut() {
+                let existing = last.content.take().unwrap_or_default();
+                last.content = Some(format!("{existing}\n{meter_line}"));
+            }
+            messages.extend(tool_messages);
+
+            // If the model edited `transcript.json` during a bash tool call, keep
+            // the edited file intact for the next turn's sync/validation while
+            // updating `.state/transcript.last_good.json` as our rollback target.
+            if store.is_disk_modified()? {
+                store.persist_last_good_only(&messages)?;
+            } else {
+                store.persist_good(&messages)?;
+            }
+
+            meta.elapsed_s = started.elapsed().as_secs_f64();
+            write_meta(&meta_path, &meta)?;
+
+            if was_cancelled || cancel.is_cancelled() {
+                return finish_run(
+                    &meta_path,
+                    &result_path,
+                    &mut meta,
+                    started,
+                    "cancelled",
+                    "cancelled",
+                    &last_assistant_text,
+                    &on_event,
+                );
+            }
+
+            if let Some(cap) = config.max_cost_usd {
+                if meta.total_cost_usd >= cap {
+                    return finish_run(
+                        &meta_path,
+                        &result_path,
+                        &mut meta,
+                        started,
+                        "stopped",
+                        "max_cost_usd",
+                        &last_assistant_text,
+                        &on_event,
+                    );
+                }
+            }
+
+            if meta.turns >= config.max_turns {
+                return finish_run(
+                    &meta_path,
+                    &result_path,
+                    &mut meta,
+                    started,
+                    "stopped",
+                    "max_turns",
+                    &last_assistant_text,
+                    &on_event,
+                );
+            }
+        }
+    }
+
+    async fn call_llm_with_stream<E>(
+        &self,
+        config: &RunConfig,
+        messages: &[Message],
+        turn: u32,
+        cancel: CancellationToken,
+        on_event: &Arc<E>,
+    ) -> Result<crate::llm::LlmResponse, LlmError>
+    where
+        E: Fn(KernelEvent) + Send + Sync + 'static,
+    {
+        let cb = Arc::clone(on_event);
+        self.llm
+            .stream_completion(config, messages, cancel, move |delta| {
+                cb(KernelEvent::TokenDelta {
+                    turn,
+                    delta: delta.to_string(),
+                });
+            })
+            .await
+    }
+}
+
+fn load_or_init_meta(meta_path: &Path, session_id: &str, config: &RunConfig) -> RunMeta {
+    if let Ok(bytes) = std::fs::read(meta_path) {
+        if let Ok(meta) = serde_json::from_slice::<RunMeta>(&bytes) {
+            return meta;
+        }
+    }
+    RunMeta {
+        session_id: session_id.to_string(),
+        model: config.model.clone(),
+        api_mode: config.api_mode,
+        turns: 0,
+        total_input_tokens: 0,
+        total_cached_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: 0.0,
+        elapsed_s: 0.0,
+        status: "running".to_string(),
+        stop_reason: None,
+    }
+}
+
+fn write_meta(path: &Path, meta: &RunMeta) -> Result<(), KernelError> {
+    let bytes = serde_json::to_vec_pretty(meta)?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_run<E>(
+    meta_path: &Path,
+    result_path: &Path,
+    meta: &mut RunMeta,
+    started: Instant,
+    status: &str,
+    stop_reason: &str,
+    final_response: &str,
+    on_event: &Arc<E>,
+) -> Result<RunOutput, KernelError>
+where
+    E: Fn(KernelEvent) + Send + Sync + 'static,
+{
+    meta.elapsed_s = started.elapsed().as_secs_f64();
+    meta.status = status.to_string();
+    meta.stop_reason = Some(stop_reason.to_string());
+    write_meta(meta_path, meta)?;
+    std::fs::write(result_path, final_response)?;
+
+    on_event(KernelEvent::Done {
+        stop_reason: stop_reason.to_string(),
+        turns: meta.turns,
+        total_cost_usd: meta.total_cost_usd,
+        result_path: Some(result_path.display().to_string()),
+    });
+
+    Ok(RunOutput {
+        meta: meta.clone(),
+        final_response: final_response.to_string(),
+        result_path: result_path.to_path_buf(),
+    })
+}
+
+fn fail_run<E>(
+    meta_path: &Path,
+    meta: &mut RunMeta,
+    started: Instant,
+    err: LlmError,
+    on_event: &Arc<E>,
+) -> Result<RunOutput, KernelError>
+where
+    E: Fn(KernelEvent) + Send + Sync + 'static,
+{
+    meta.elapsed_s = started.elapsed().as_secs_f64();
+    meta.status = "error".to_string();
+    meta.stop_reason = Some("error".to_string());
+    let _ = write_meta(meta_path, meta);
+    on_event(KernelEvent::Error {
+        message: err.to_string(),
+    });
+    Err(KernelError::Llm(err))
+}
