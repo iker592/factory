@@ -603,3 +603,24 @@ where
     });
     Err(KernelError::Llm(err))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_prompt_is_concise_and_preserves_runtime_contract() {
+        let word_count = SYSTEM_PROMPT_TEMPLATE.split_whitespace().count();
+        assert!(
+            word_count < 200,
+            "system prompt must stay under 200 words, got {word_count}"
+        );
+        let rendered = render_system_prompt(Path::new("/tmp/session/transcript.json"));
+        assert!(rendered.contains("bash(command, timeout_s?)"));
+        assert!(rendered.contains("nohup"));
+        assert!(rendered.contains("log/outputs/"));
+        assert!(rendered.contains("/tmp/session/transcript.json"));
+        assert!(rendered.contains(".state/transcript.last_good.json"));
+        assert!(rendered.contains("log/result.md"));
+    }
+}

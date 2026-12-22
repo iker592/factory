@@ -1,0 +1,29 @@
+[
+  {
+    "sku": "HW-01",
+    "title": "Torque Wrench",
+    "qty": 3,
+    "unit_cents": 4500,
+    "category": "hardware"
+  },
+  {
+    "sku": "HW-02",
+    "title": "Socket Set",
+    "qty": 2,
+    "unit_cents": 2500,
+    "category": "hardware"
+  },
+  {
+    "sku": "OF-01",
+    "title": "Notebook Pack",
+    "qty": 10,
+    "unit_cents": 600,
+    "category": "office"
+  },
+  {
+    "sku": "MS-01",
+    "title": "Cable Ties",
+    "qty": 5,
+    "unit_cents": 400
+  }
+]

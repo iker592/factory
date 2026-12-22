@@ -79,6 +79,7 @@ def build_json_report(summary: BenchmarkSummary) -> dict[str, Any]:
         "generated_at": datetime.now(tz=timezone.utc).isoformat(),
         "model": summary.model,
         "api_base": summary.api_base,
+        "temperature": summary.temperature,
         "max_total_usd": summary.max_total_usd,
         "total_spent_usd": round(summary.total_spent_usd, 8),
         "budget_exhausted": summary.budget_exhausted,
@@ -113,6 +114,7 @@ def build_markdown_report(summary: BenchmarkSummary) -> str:
         "",
         f"- **Model:** `{summary.model}`",
         f"- **Endpoint:** `{summary.api_base}`",
+        f"- **Temperature:** `{summary.temperature}`",
         f"- **Spend:** `${summary.total_spent_usd:.6f}` / `${summary.max_total_usd:.2f}`"
         + (" (**budget cap reached**)" if summary.budget_exhausted else ""),
         f"- **Mode:** `{mode_label}`",
