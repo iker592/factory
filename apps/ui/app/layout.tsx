@@ -16,6 +16,7 @@ export default function RootLayout({ children }: { children: ReactNode }): JSX.E
           <nav className="mx-auto flex max-w-5xl items-center gap-6 px-5 py-4" aria-label="Main">
             <Link href="/" className="font-semibold">Factory Control</Link>
             <Link href="/tickets" className="text-sm font-medium text-slate-700 hover:underline">Tickets</Link>
+            <Link href="/boty" className="text-sm font-medium text-slate-700 hover:underline">Boty</Link>
           </nav>
         </header>
         <main className="mx-auto max-w-5xl space-y-6 px-5 py-8">{children}</main>
