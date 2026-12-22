@@ -86,10 +86,11 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     };
   }
 
+  const repo = resolveRunRepo(deps.repoPath);
   if (deps.runStore) {
     const summary: RunSummaryDoc = {
       title: ticketId,
-      repo: process.env['REPO_URL'] ?? process.env['REPO_PATH'] ?? 'unknown',
+      repo,
       status: 'running',
       createdAt: new Date().toISOString(),
       ticketId,
@@ -133,6 +134,21 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
   }
 }
 
+/**
+ * Prefer REPO_URL (git remote), then the ticket's workspace path.
+ * Never write a placeholder like "unknown".
+ */
+export function resolveRunRepo(repoPath: string): string {
+  const url = process.env['REPO_URL']?.trim();
+  if (url) return url;
+  const trimmed = repoPath.trim();
+  if (trimmed.length > 0) return trimmed;
+  const pathEnv = process.env['REPO_PATH']?.trim();
+  if (pathEnv) return pathEnv;
+  return repoPath;
+}
+
+/** Finish patch only — must not rewrite createdAt or wipe repo. */
 async function finalizeRun(
   runStore: RunStore | undefined,
   ticketId: string,
@@ -140,12 +156,8 @@ async function finalizeRun(
 ): Promise<void> {
   if (!runStore) return;
   await runStore.upsertRun(ticketId, {
-    title: ticketId,
-    repo: process.env['REPO_URL'] ?? process.env['REPO_PATH'] ?? 'unknown',
     status,
-    createdAt: new Date().toISOString(),
     finishedAt: new Date().toISOString(),
-    ticketId,
   });
 }
 

@@ -32,9 +32,9 @@ class MemoryEvents implements EventSink {
 
 class MemoryRuns implements RunStore {
   readonly runs = new Map<string, RunSummaryDoc>();
-  upsertRun(runId: string, data: RunSummaryDoc): Promise<void> {
+  upsertRun(runId: string, data: Partial<RunSummaryDoc>): Promise<void> {
     const existing = this.runs.get(runId);
-    this.runs.set(runId, { ...(existing ?? data), ...data });
+    this.runs.set(runId, { ...existing, ...data } as RunSummaryDoc);
     return Promise.resolve();
   }
 }

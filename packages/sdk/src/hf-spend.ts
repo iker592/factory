@@ -89,14 +89,22 @@ export type SpendDecision =
       capUsd: number;
     };
 
-export interface ModelCallEvent extends BoardEvent {
-  kind: 'model_call';
+export interface ModelCallEventData {
+  nodeId?: string;
   model: string;
   callId: string;
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
-  costUsd: number;
+  /** USD cost for this call (EventSink / UI convention). */
+  usd: number;
+}
+
+export interface ModelCallEvent extends BoardEvent {
+  kind: 'model_call';
+  nodeId?: string;
+  /** Nested payload written to runs/{runId}/events — includes nodeId, model, tokens, usd. */
+  data: ModelCallEventData;
 }
 
 export interface RunDoneEvent extends BoardEvent {
@@ -208,6 +216,7 @@ export class HfSpendGuard {
     callId: string;
     runId: string;
     seq: number;
+    nodeId?: string;
   } & PricedCall): Promise<{ costUsd: number; monthToDateUsd: number; duplicate: boolean; event: ModelCallEvent }> {
     assertCallId(input.callId);
     const costUsd = priceModelCall(input.model, input);
@@ -222,17 +231,22 @@ export class HfSpendGuard {
       outputTokens: input.outputTokens,
       cachedInputTokens: input.cachedInputTokens,
     });
-    const event: ModelCallEvent = {
-      runId: input.runId,
-      seq: input.seq,
-      ts,
-      kind: 'model_call',
+    const data: ModelCallEventData = {
+      ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
       model: input.model,
       callId: input.callId,
       inputTokens: input.inputTokens,
       outputTokens: input.outputTokens,
       cachedInputTokens: input.cachedInputTokens,
-      costUsd: settled.costUsd,
+      usd: settled.costUsd,
+    };
+    const event: ModelCallEvent = {
+      runId: input.runId,
+      seq: input.seq,
+      ts,
+      kind: 'model_call',
+      ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
+      data,
     };
     if (!settled.duplicate) {
       await this.append(event);
