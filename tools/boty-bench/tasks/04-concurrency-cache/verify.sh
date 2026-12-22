@@ -28,7 +28,7 @@ calls_lock = threading.Lock()
 conc = TTLCache(max_size=16)
 
 def slow_factory() -> str:
-    nonlocal calls
+    global calls
     time.sleep(0.01)
     with calls_lock:
         calls += 1

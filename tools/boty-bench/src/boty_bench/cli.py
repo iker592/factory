@@ -95,6 +95,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run against a local deterministic mock OpenAI SSE server ($0 spend)",
     )
+    parser.add_argument(
+        "--keep-sessions",
+        action="store_true",
+        help="Preserve per-run session transcripts and workspaces under <output-dir>/sessions/",
+    )
     return parser.parse_args(argv)
 
 
@@ -126,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    work_root = (args.output_dir / "sessions") if args.keep_sessions else None
+
     if args.mock and not args.dry_run:
         with MockOpenAIServer() as mock_srv:
             cfg = BenchConfig(
@@ -140,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=False,
                 mock=True,
             )
-            summary = run_benchmark(tasks, cfg)
+            summary = run_benchmark(tasks, cfg, work_root=work_root)
     else:
         cfg = BenchConfig(
             api_base=args.api_base,
@@ -153,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             harnesses=harnesses,
             dry_run=args.dry_run,
         )
-        summary = run_benchmark(tasks, cfg)
+        summary = run_benchmark(tasks, cfg, work_root=work_root)
 
     json_path, md_path = write_reports(summary, args.output_dir)
     print(build_markdown_report(summary))

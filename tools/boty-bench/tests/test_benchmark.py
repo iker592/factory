@@ -198,6 +198,7 @@ def test_cli_dry_run_and_mock_mode(tmp_path: Path) -> None:
             "--tasks",
             "01-py-interval-merge",
             "--mock",
+            "--keep-sessions",
             "--boty-bin",
             str(mock_boty),
             "--output-dir",
@@ -207,8 +208,13 @@ def test_cli_dry_run_and_mock_mode(tmp_path: Path) -> None:
     assert rc_mock == 0
     mock_json = json.loads((mock_out / "results.json").read_text(encoding="utf-8"))
     assert mock_json["dry_run"] is False
+    assert mock_json["mock"] is True
     assert len(mock_json["results"]) == 2
     assert all(r["turns"] == 2 for r in mock_json["results"])
+    for h in ("boty", "baseline"):
+        sess_dir = mock_out / "sessions" / f"01-py-interval-merge__{h}" / "session"
+        assert (sess_dir / "transcript.json").is_file()
+        assert (sess_dir / ".state" / "meta.json").is_file()
 
 
 def test_real_boty_kernel_if_present(tmp_path: Path) -> None:
