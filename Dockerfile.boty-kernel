@@ -9,6 +9,7 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/boty-kernel ./crates/boty-kernel
+COPY crates/boty-tui ./crates/boty-tui
 
 RUN cargo build --release --locked --bin boty-kernel \
     && strip /src/target/release/boty-kernel
