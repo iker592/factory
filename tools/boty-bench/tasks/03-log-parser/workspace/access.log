@@ -1,0 +1,12 @@
+ts=2026-12-01T00:00:01Z method=GET path=/api/health status=200 latency_ms=12
+ts=2026-12-01T00:00:02Z method=POST path=/api/checkout status=500 latency_ms=450
+ts=2026-12-01T00:00:03Z method=GET path=/api/items status=200 latency_ms=25
+GARBAGE LINE WITHOUT FIELDS
+ts=2026-12-01T00:00:04Z method=POST path=/api/checkout status=502 latency_ms=900
+ts=2026-12-01T00:00:05Z method=GET path=/docs status=301 latency_ms=18
+ts=2026-12-01T00:00:06Z method=GET path=/api/search status=503 latency_ms=220
+ts=2026-12-01T00:00:07Z method=GET path=/api/items status=404 latency_ms=30
+ts=2026-12-01T00:00:08Z method=POST path=/api/auth status=500 latency_ms=110
+ts=2026-12-01T00:00:09Z method=GET path=/api/items status=200 latency_ms=40
+ts=2026-12-01T00:00:10Z method=GET path=/api/items status=204 latency_ms=55
+ts=2026-12-01T00:00:11Z method=GET path=/api/broken status=not_an_int latency_ms=10
