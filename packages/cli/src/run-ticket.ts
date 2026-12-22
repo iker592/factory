@@ -10,10 +10,10 @@
 
 import {
   DagValidator,
-  RuntimeFactory,
   createCloudStorageTranscriptStore,
   createFirestoreRunPersistence,
   createFirestoreTicketGuard,
+  createTicketRoleRuntimes,
   defaultTicketDag,
   runTicketDag,
 } from '@factory/sdk';
@@ -33,6 +33,7 @@ export interface ProductionStorageFactories {
     guard: TicketDagDeps['guard'];
     nextCall: TicketDagDeps['nextCall'];
   }>;
+  createRoleRuntimes?: (ticketId: string) => Map<string, Runtime>;
 }
 
 export async function runTicket(ticketId: string, deps?: TicketDagDeps): Promise<TicketRunResult> {
@@ -80,11 +81,9 @@ export async function productionDeps(
     const messages = validation.errors.map(error => error.message).join('; ');
     throw new Error(`Ticket DAG is invalid: ${messages}`);
   }
-  const roleRuntimes = new Map<string, Runtime>([
-    ['builder', RuntimeFactory.createForRole('builder')],
-    ['verifier', RuntimeFactory.createForRole('verifier')],
-    ['reviewer', RuntimeFactory.createForRole('reviewer')],
-  ]);
+  const roleRuntimes = factories.createRoleRuntimes
+    ? factories.createRoleRuntimes(ticketId)
+    : createTicketRoleRuntimes(ticketId);
   return {
     guard: guardDeps.guard,
     nextCall: guardDeps.nextCall,

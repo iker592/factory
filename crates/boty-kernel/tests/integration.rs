@@ -911,3 +911,45 @@ async fn collect_sse_until_done(resp: reqwest::Response) -> Vec<KernelEvent> {
     }
     events
 }
+
+#[tokio::test]
+async fn server_healthz_returns_200_ok() {
+    let dir = TempDir::new().unwrap();
+    let state = ServerState::new(dir.path().to_path_buf(), 60);
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let resp = reqwest::get(format!("http://{addr}/healthz"))
+        .await
+        .expect("GET /healthz");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+}
+
+#[test]
+fn resolve_bind_addr_honors_flag_port_env_and_default() {
+    use boty_kernel::server::resolve_bind_addr;
+
+    let explicit: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+    assert_eq!(
+        resolve_bind_addr(Some(explicit), Some("8080")).unwrap(),
+        explicit
+    );
+    assert_eq!(
+        resolve_bind_addr(None, Some("9090")).unwrap(),
+        "0.0.0.0:9090".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        resolve_bind_addr(None, Some("")).unwrap(),
+        "127.0.0.1:8080".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        resolve_bind_addr(None, None).unwrap(),
+        "127.0.0.1:8080".parse::<SocketAddr>().unwrap()
+    );
+    assert!(resolve_bind_addr(None, Some("not-a-port")).is_err());
+}

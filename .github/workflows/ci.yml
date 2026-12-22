@@ -112,3 +112,4 @@ jobs:
           docker build -f docker/sandbox.Dockerfile -t factory-sandbox:ci .
           docker build -f docker/runner.Dockerfile -t factory-runner:ci .
           docker build -f docker/ui.Dockerfile -t factory-ui:ci .
+          docker build -f Dockerfile.boty-kernel -t factory-boty-kernel:ci .

@@ -58,7 +58,34 @@ export {
   defaultTicketDag,
   createFirestoreTicketGuard,
   resolveRunRepo,
+  readBotyExecutionMode,
+  createTicketRoleRuntimes,
 } from './ticket-runner.js';
+export {
+  GkeBotyRunner,
+  GkeBotyRuntime,
+  buildBotyJobManifest,
+  parseBotyKernelLogs,
+  resolveGkeBotyConfig,
+  sanitizeK8sName,
+  defaultGcpAccessTokenProvider,
+  DEFAULT_GKE_CLUSTER_NAME,
+  DEFAULT_GKE_REGION,
+  DEFAULT_GKE_PROJECT_ID,
+  DEFAULT_GKE_NAMESPACE,
+  DEFAULT_BOTY_KERNEL_IMAGE,
+} from './gke-boty-runner.js';
+export type {
+  GkeBotyRunnerConfig,
+  ResolvedGkeBotyConfig,
+  GkeBotyJobRequest,
+  GkeBotyJobResult,
+  GkeBotyJobUsage,
+  GkeBotyRuntimeOptions,
+  K8sJobManifest,
+  K8sJobResponse,
+  ParsedBotyLogs,
+} from './gke-boty-runner.js';
 export { createFirestoreSpendLedger } from './spend-firestore.js';
 export {
   FirestoreEventSink,
@@ -72,7 +99,13 @@ export {
 export type { RunStore, RunSummaryDoc, RunStatus } from './storage-gcp.js';
 export type { BoardEvent as StorageBoardEvent, EventSink, TranscriptStore, StreamChunk } from './storage.js';
 export type { PricedCall, SpendDecision, ModelCallEvent, ModelCallEventData } from './hf-spend.js';
-export type { TicketRunDeps, TicketDagDeps, TicketRunResult } from './ticket-runner.js';
+export type {
+  TicketRunDeps,
+  TicketDagDeps,
+  TicketRunResult,
+  BotyExecutionMode,
+  CreateTicketRoleRuntimesOptions,
+} from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';
 
 // Notion intake

@@ -1,0 +1,39 @@
+# Slim multi-stage container for boty-kernel.
+# Serves both:
+#   - GKE Autopilot headless pods: boty-kernel run --session ... --workdir ... --config ... --task ...
+#   - Cloud Run streaming gateway: boty-kernel serve (binds 0.0.0.0:${PORT:-8080})
+
+FROM rust:1-slim-bookworm AS builder
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/boty-kernel ./crates/boty-kernel
+
+RUN cargo build --release --locked --bin boty-kernel \
+    && strip /src/target/release/boty-kernel
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 10001 boty \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash boty \
+    && mkdir -p /workspace /sessions \
+    && chown -R boty:boty /workspace /sessions
+
+COPY --from=builder /src/target/release/boty-kernel /usr/local/bin/boty-kernel
+
+ENV PORT=8080
+USER boty
+WORKDIR /workspace
+EXPOSE 8080
+
+ENTRYPOINT ["boty-kernel"]
+CMD ["serve", "--sessions-dir", "/sessions"]

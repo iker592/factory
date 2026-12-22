@@ -36,9 +36,9 @@ enum Commands {
     },
     /// Run the HTTP + SSE + WebSocket session server.
     Serve {
-        /// Socket address to bind, e.g. 127.0.0.1:8080.
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        bind: SocketAddr,
+        /// Socket address to bind, e.g. 0.0.0.0:8080. Defaults to 0.0.0.0:$PORT when PORT is set, or 127.0.0.1:8080.
+        #[arg(long)]
+        bind: Option<SocketAddr>,
         /// Root directory where session folders are stored.
         #[arg(long, default_value = "./sessions")]
         sessions_dir: PathBuf,
@@ -121,7 +121,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sessions_dir,
             ticket_ttl_secs,
         } => {
-            server::serve(bind, sessions_dir, ticket_ttl_secs).await?;
+            let bind_addr = server::resolve_bind_addr(bind, std::env::var("PORT").ok().as_deref())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            server::serve(bind_addr, sessions_dir, ticket_ttl_secs).await?;
         }
     }
 

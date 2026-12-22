@@ -1,0 +1,849 @@
+/**
+ * GKE Autopilot Job/Pod runner for headless `boty-kernel run` executions.
+ *
+ * Uses the Kubernetes batch/v1 Jobs API over native fetch (or node:https when
+ * verifying a custom GKE cluster CA certificate) with GCP Application Default
+ * Credentials (metadata server or explicit bearer token) — zero extra npm deps.
+ */
+
+import { randomBytes } from 'crypto';
+import * as https from 'https';
+import type {
+  CompletionRequest,
+  CompletionResponse,
+  Runtime,
+  StreamEvent,
+} from './runtime.js';
+
+export const DEFAULT_GKE_CLUSTER_NAME = 'boty-cluster';
+export const DEFAULT_GKE_REGION = 'us-east1';
+export const DEFAULT_GKE_PROJECT_ID = 'iker-factory';
+export const DEFAULT_GKE_NAMESPACE = 'boty';
+export const DEFAULT_BOTY_KERNEL_IMAGE =
+  'us-east1-docker.pkg.dev/iker-factory/factory/boty-kernel:latest';
+export const DEFAULT_TTL_SECONDS_AFTER_FINISHED = 600;
+export const DEFAULT_JOB_TIMEOUT_MS = 900_000;
+export const DEFAULT_POLL_INTERVAL_MS = 3_000;
+export const BOTY_NON_ROOT_UID = 10001;
+
+export interface GkeBotyRunnerConfig {
+  projectId?: string;
+  region?: string;
+  clusterName?: string;
+  namespace?: string;
+  image?: string;
+  clusterEndpoint?: string;
+  caCertBase64?: string;
+  serviceAccountName?: string;
+  hfSecretName?: string;
+  ttlSecondsAfterFinished?: number;
+  defaultTimeoutMs?: number;
+  pollIntervalMs?: number;
+  cpu?: string;
+  memory?: string;
+  ephemeralStorage?: string;
+  fetchFn?: typeof fetch;
+  getAccessToken?: () => Promise<string>;
+}
+
+export interface ResolvedGkeBotyConfig {
+  projectId: string;
+  region: string;
+  clusterName: string;
+  namespace: string;
+  image: string;
+  clusterEndpoint?: string;
+  caCertBase64?: string;
+  serviceAccountName?: string;
+  hfSecretName: string;
+  ttlSecondsAfterFinished: number;
+  defaultTimeoutMs: number;
+  pollIntervalMs: number;
+  cpu: string;
+  memory: string;
+  ephemeralStorage: string;
+}
+
+export interface GkeBotyJobRequest {
+  ticketId: string;
+  role: string;
+  task: string;
+  model?: string;
+  baseUrl?: string;
+  maxTurns?: number;
+  maxCostUsd?: number;
+  timeoutMs?: number;
+  env?: Record<string, string>;
+}
+
+export interface GkeBotyJobUsage {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens?: number;
+  totalTokens: number;
+}
+
+export interface GkeBotyJobResult {
+  jobName: string;
+  namespace: string;
+  status: 'succeeded' | 'failed' | 'timed_out';
+  exitCode?: number;
+  output: string;
+  logs: string;
+  usage: GkeBotyJobUsage;
+  stopReason?: string;
+  turns?: number;
+  totalCostUsd?: number;
+  error?: string;
+}
+
+export interface K8sEnvVar {
+  name: string;
+  value?: string;
+  valueFrom?: {
+    secretKeyRef: {
+      name: string;
+      key: string;
+      optional?: boolean;
+    };
+  };
+}
+
+export interface K8sJobManifest {
+  apiVersion: 'batch/v1';
+  kind: 'Job';
+  metadata: {
+    name: string;
+    namespace: string;
+    labels: Record<string, string>;
+  };
+  spec: {
+    backoffLimit: number;
+    ttlSecondsAfterFinished: number;
+    activeDeadlineSeconds: number;
+    template: {
+      metadata: {
+        labels: Record<string, string>;
+      };
+      spec: {
+        restartPolicy: 'Never';
+        serviceAccountName?: string;
+        securityContext: {
+          runAsNonRoot: true;
+          runAsUser: number;
+          runAsGroup: number;
+          fsGroup: number;
+          seccompProfile: { type: 'RuntimeDefault' };
+        };
+        volumes: Array<{ name: string; emptyDir: Record<string, never> }>;
+        containers: Array<{
+          name: string;
+          image: string;
+          command: string[];
+          args: string[];
+          env: K8sEnvVar[];
+          securityContext: {
+            allowPrivilegeEscalation: false;
+            readOnlyRootFilesystem: false;
+            capabilities: { drop: ['ALL'] };
+          };
+          resources: {
+            requests: Record<string, string>;
+            limits: Record<string, string>;
+          };
+          volumeMounts: Array<{ name: string; mountPath: string }>;
+        }>;
+      };
+    };
+  };
+}
+
+interface K8sJobCondition {
+  type?: string;
+  status?: string;
+  reason?: string;
+  message?: string;
+}
+
+export interface K8sJobResponse {
+  metadata?: { name?: string; namespace?: string };
+  status?: {
+    active?: number;
+    succeeded?: number;
+    failed?: number;
+    conditions?: K8sJobCondition[];
+  };
+}
+
+interface K8sPodListResponse {
+  items?: Array<{
+    metadata?: { name?: string };
+    status?: {
+      phase?: string;
+      containerStatuses?: Array<{
+        name?: string;
+        state?: {
+          terminated?: {
+            exitCode?: number;
+            reason?: string;
+            message?: string;
+          };
+        };
+      }>;
+    };
+  }>;
+}
+
+export interface ParsedBotyLogs {
+  output: string;
+  usage: GkeBotyJobUsage;
+  stopReason?: string;
+  turns?: number;
+  totalCostUsd?: number;
+  error?: string;
+}
+
+/** Sanitize a string into a valid DNS-1123 Kubernetes name segment. */
+export function sanitizeK8sName(raw: string, maxLength = 63): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const truncated = cleaned.slice(0, maxLength).replace(/-+$/g, '');
+  return truncated.length > 0 ? truncated : 'boty';
+}
+
+export function resolveGkeBotyConfig(
+  config: GkeBotyRunnerConfig = {},
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedGkeBotyConfig {
+  const clusterEndpoint = config.clusterEndpoint ?? env['GKE_CLUSTER_ENDPOINT'];
+  const caCertBase64 = config.caCertBase64 ?? env['GKE_CLUSTER_CA_CERT'];
+  const serviceAccountName = config.serviceAccountName ?? env['GKE_SERVICE_ACCOUNT'];
+
+  return {
+    projectId: config.projectId ?? env['GCP_PROJECT_ID'] ?? DEFAULT_GKE_PROJECT_ID,
+    region: config.region ?? env['GCP_REGION'] ?? DEFAULT_GKE_REGION,
+    clusterName: config.clusterName ?? env['GKE_CLUSTER_NAME'] ?? DEFAULT_GKE_CLUSTER_NAME,
+    namespace: config.namespace ?? env['GKE_NAMESPACE'] ?? DEFAULT_GKE_NAMESPACE,
+    image: config.image ?? env['BOTY_KERNEL_IMAGE'] ?? DEFAULT_BOTY_KERNEL_IMAGE,
+    ...(clusterEndpoint !== undefined && clusterEndpoint.trim().length > 0
+      ? { clusterEndpoint: clusterEndpoint.trim() }
+      : {}),
+    ...(caCertBase64 !== undefined && caCertBase64.trim().length > 0
+      ? { caCertBase64: caCertBase64.trim() }
+      : {}),
+    ...(serviceAccountName !== undefined && serviceAccountName.trim().length > 0
+      ? { serviceAccountName: serviceAccountName.trim() }
+      : {}),
+    hfSecretName: config.hfSecretName ?? env['GKE_HF_SECRET_NAME'] ?? 'boty-secrets',
+    ttlSecondsAfterFinished: config.ttlSecondsAfterFinished ?? DEFAULT_TTL_SECONDS_AFTER_FINISHED,
+    defaultTimeoutMs: config.defaultTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS,
+    pollIntervalMs: config.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
+    cpu: config.cpu ?? env['GKE_BOTY_CPU'] ?? '1',
+    memory: config.memory ?? env['GKE_BOTY_MEMORY'] ?? '2Gi',
+    ephemeralStorage: config.ephemeralStorage ?? env['GKE_BOTY_EPHEMERAL_STORAGE'] ?? '4Gi',
+  };
+}
+
+/**
+ * Obtain a GCP OAuth2 access token from GKE_BEARER_TOKEN or the GCE/Cloud Run
+ * metadata server (Application Default Credentials).
+ */
+export async function defaultGcpAccessTokenProvider(
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<string> {
+  const explicit = process.env['GKE_BEARER_TOKEN']?.trim();
+  if (explicit) return explicit;
+
+  const response = await fetchFn(
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+    {
+      headers: { 'Metadata-Flavor': 'Google' },
+    },
+  );
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(
+      `Failed to fetch GCP metadata access token (${response.status}): ${body}`,
+    );
+  }
+  const payload = (await response.json()) as { access_token?: string };
+  if (!payload.access_token) {
+    throw new Error('GCP metadata server response did not include access_token');
+  }
+  return payload.access_token;
+}
+
+/** Build a GKE Autopilot-ready batch/v1 Job manifest for `boty-kernel run`. */
+export function buildBotyJobManifest(
+  jobName: string,
+  req: GkeBotyJobRequest,
+  config: ResolvedGkeBotyConfig,
+): K8sJobManifest {
+  const timeoutMs = req.timeoutMs ?? config.defaultTimeoutMs;
+  const activeDeadlineSeconds = Math.max(60, Math.ceil(timeoutMs / 1000));
+
+  const runConfig: Record<string, unknown> = {};
+  if (req.model !== undefined) runConfig['model'] = req.model;
+  if (req.baseUrl !== undefined) runConfig['base_url'] = req.baseUrl;
+  if (req.maxTurns !== undefined) runConfig['max_turns'] = req.maxTurns;
+  if (req.maxCostUsd !== undefined) runConfig['max_cost_usd'] = req.maxCostUsd;
+
+  const labels: Record<string, string> = {
+    'app.kubernetes.io/name': 'boty-kernel',
+    'app.kubernetes.io/managed-by': 'factory-sdk',
+    'factory.boty/ticket': sanitizeK8sName(req.ticketId, 63),
+    'factory.boty/role': sanitizeK8sName(req.role, 63),
+  };
+
+  const envVars: K8sEnvVar[] = [
+    { name: 'BOTY_TASK', value: req.task },
+    { name: 'BOTY_CONFIG', value: JSON.stringify(runConfig) },
+    { name: 'BOTY_TICKET_ID', value: req.ticketId },
+    { name: 'BOTY_ROLE', value: req.role },
+    {
+      name: 'HF_TOKEN',
+      valueFrom: {
+        secretKeyRef: {
+          name: config.hfSecretName,
+          key: 'HF_TOKEN',
+          optional: true,
+        },
+      },
+    },
+  ];
+
+  if (req.env) {
+    for (const [name, value] of Object.entries(req.env)) {
+      envVars.push({ name, value });
+    }
+  }
+
+  const resources = {
+    cpu: config.cpu,
+    memory: config.memory,
+    'ephemeral-storage': config.ephemeralStorage,
+  };
+
+  return {
+    apiVersion: 'batch/v1',
+    kind: 'Job',
+    metadata: {
+      name: jobName,
+      namespace: config.namespace,
+      labels,
+    },
+    spec: {
+      backoffLimit: 0,
+      ttlSecondsAfterFinished: config.ttlSecondsAfterFinished,
+      activeDeadlineSeconds,
+      template: {
+        metadata: { labels },
+        spec: {
+          restartPolicy: 'Never',
+          ...(config.serviceAccountName !== undefined
+            ? { serviceAccountName: config.serviceAccountName }
+            : {}),
+          securityContext: {
+            runAsNonRoot: true,
+            runAsUser: BOTY_NON_ROOT_UID,
+            runAsGroup: BOTY_NON_ROOT_UID,
+            fsGroup: BOTY_NON_ROOT_UID,
+            seccompProfile: { type: 'RuntimeDefault' },
+          },
+          volumes: [
+            { name: 'sessions', emptyDir: {} },
+            { name: 'workspace', emptyDir: {} },
+            { name: 'tmp', emptyDir: {} },
+          ],
+          containers: [
+            {
+              name: 'boty-kernel',
+              image: config.image,
+              command: ['/bin/bash', '-lc'],
+              args: [
+                'printf "%s" "$BOTY_TASK" > /sessions/task.md && exec boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md',
+              ],
+              env: envVars,
+              securityContext: {
+                allowPrivilegeEscalation: false,
+                readOnlyRootFilesystem: false,
+                capabilities: { drop: ['ALL'] },
+              },
+              resources: {
+                requests: { ...resources },
+                limits: { ...resources },
+              },
+              volumeMounts: [
+                { name: 'sessions', mountPath: '/sessions' },
+                { name: 'workspace', mountPath: '/workspace' },
+                { name: 'tmp', mountPath: '/tmp' },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  };
+}
+
+/** Parse JSONL `KernelEvent` lines emitted by `boty-kernel run` stdout. */
+export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
+  const tokens: string[] = [];
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cachedTokens = 0;
+  let stopReason: string | undefined;
+  let turns: number | undefined;
+  let totalCostUsd: number | undefined;
+  let error: string | undefined;
+
+  for (const rawLine of logs.split('\n')) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const type = parsed['type'];
+    if (type === 'token_delta' && typeof parsed['delta'] === 'string') {
+      tokens.push(parsed['delta']);
+    } else if (type === 'meter') {
+      if (typeof parsed['input_tokens'] === 'number') promptTokens = parsed['input_tokens'];
+      if (typeof parsed['output_tokens'] === 'number') completionTokens = parsed['output_tokens'];
+      if (typeof parsed['cached_tokens'] === 'number') cachedTokens = parsed['cached_tokens'];
+      if (typeof parsed['cost_usd'] === 'number') totalCostUsd = parsed['cost_usd'];
+    } else if (type === 'done') {
+      if (typeof parsed['stop_reason'] === 'string') stopReason = parsed['stop_reason'];
+      if (typeof parsed['turns'] === 'number') turns = parsed['turns'];
+      if (typeof parsed['total_cost_usd'] === 'number') totalCostUsd = parsed['total_cost_usd'];
+    } else if (type === 'error' && typeof parsed['message'] === 'string') {
+      error = parsed['message'];
+    }
+  }
+
+  const output = tokens.join('').trim() || logs.trim();
+  const usage: GkeBotyJobUsage = {
+    promptTokens,
+    completionTokens,
+    ...(cachedTokens > 0 ? { cachedTokens } : {}),
+    totalTokens: promptTokens + completionTokens,
+  };
+
+  return {
+    output,
+    usage,
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    ...(turns !== undefined ? { turns } : {}),
+    ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+function classifyJobStatus(
+  job: K8sJobResponse,
+): { state: 'running' | 'succeeded' | 'failed'; reason?: string } {
+  const status = job.status;
+  if (!status) return { state: 'running' };
+  if ((status.succeeded ?? 0) >= 1) return { state: 'succeeded' };
+  if ((status.failed ?? 0) >= 1) {
+    const failedCond = status.conditions?.find(
+      c => c.type === 'Failed' && c.status === 'True',
+    );
+    const reason = failedCond?.message ?? failedCond?.reason ?? 'Kubernetes Job failed';
+    return { state: 'failed', reason };
+  }
+  const completeCond = status.conditions?.find(
+    c => c.type === 'Complete' && c.status === 'True',
+  );
+  if (completeCond) return { state: 'succeeded' };
+
+  const failedCond = status.conditions?.find(
+    c => c.type === 'Failed' && c.status === 'True',
+  );
+  if (failedCond) {
+    return {
+      state: 'failed',
+      reason: failedCond.message ?? failedCond.reason ?? 'Kubernetes Job failed',
+    };
+  }
+  return { state: 'running' };
+}
+
+async function httpsRequestWithCa(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string },
+  caPem: Buffer,
+): Promise<{ ok: boolean; status: number; text: () => Promise<string> }> {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      url,
+      {
+        method: init.method,
+        headers: init.headers,
+        ca: caPem,
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const status = res.statusCode ?? 0;
+          const bodyText = Buffer.concat(chunks).toString('utf-8');
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            text: () => Promise.resolve(bodyText),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (init.body !== undefined) {
+      req.write(init.body);
+    }
+    req.end();
+  });
+}
+
+export class GkeBotyRunner {
+  readonly config: ResolvedGkeBotyConfig;
+  private readonly customFetch?: typeof fetch;
+  private readonly getAccessToken: () => Promise<string>;
+  private resolvedCluster?: { endpoint: string; caCertBase64?: string };
+
+  constructor(config: GkeBotyRunnerConfig = {}) {
+    this.config = resolveGkeBotyConfig(config);
+    if (config.fetchFn !== undefined) {
+      this.customFetch = config.fetchFn;
+    }
+    this.getAccessToken =
+      config.getAccessToken ??
+      ((): Promise<string> =>
+        defaultGcpAccessTokenProvider(this.customFetch ?? globalThis.fetch));
+  }
+
+  /** Resolve GKE cluster endpoint (explicit config or GKE Container API). */
+  async resolveCluster(): Promise<{ endpoint: string; caCertBase64?: string }> {
+    if (this.resolvedCluster) return this.resolvedCluster;
+
+    if (this.config.clusterEndpoint) {
+      const normalized = this.config.clusterEndpoint.startsWith('http')
+        ? this.config.clusterEndpoint.replace(/\/+$/, '')
+        : `https://${this.config.clusterEndpoint.replace(/\/+$/, '')}`;
+      this.resolvedCluster = {
+        endpoint: normalized,
+        ...(this.config.caCertBase64 !== undefined
+          ? { caCertBase64: this.config.caCertBase64 }
+          : {}),
+      };
+      return this.resolvedCluster;
+    }
+
+    const token = await this.getAccessToken();
+    const fetchFn = this.customFetch ?? globalThis.fetch;
+    const url =
+      `https://container.googleapis.com/v1/projects/${encodeURIComponent(this.config.projectId)}` +
+      `/locations/${encodeURIComponent(this.config.region)}` +
+      `/clusters/${encodeURIComponent(this.config.clusterName)}`;
+
+    const resp = await fetchFn(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) {
+      const body = await resp.text();
+      throw new Error(`Failed to describe GKE cluster ${this.config.clusterName} (${resp.status}): ${body}`);
+    }
+    const cluster = (await resp.json()) as {
+      endpoint?: string;
+      masterAuth?: { clusterCaCertificate?: string };
+    };
+    if (!cluster.endpoint) {
+      throw new Error(`GKE cluster ${this.config.clusterName} returned no endpoint`);
+    }
+    const caCert = cluster.masterAuth?.clusterCaCertificate;
+    this.resolvedCluster = {
+      endpoint: `https://${cluster.endpoint}`,
+      ...(caCert !== undefined ? { caCertBase64: caCert } : {}),
+    };
+    return this.resolvedCluster;
+  }
+
+  private async k8sRequest(
+    path: string,
+    options: { method?: string; body?: unknown } = {},
+  ): Promise<{ ok: boolean; status: number; text: () => Promise<string> }> {
+    const cluster = await this.resolveCluster();
+    const token = await this.getAccessToken();
+    const url = `${cluster.endpoint}${path}`;
+    const method = options.method ?? 'GET';
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    };
+    let bodyStr: string | undefined;
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      bodyStr = JSON.stringify(options.body);
+    }
+
+    if (!this.customFetch && cluster.caCertBase64) {
+      const caPem = Buffer.from(cluster.caCertBase64, 'base64');
+      return httpsRequestWithCa(
+        url,
+        { method, headers, ...(bodyStr !== undefined ? { body: bodyStr } : {}) },
+        caPem,
+      );
+    }
+
+    const fetchFn = this.customFetch ?? globalThis.fetch;
+    const resp = await fetchFn(url, {
+      method,
+      headers,
+      ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+    });
+    return {
+      ok: resp.ok,
+      status: resp.status,
+      text: () => resp.text(),
+    };
+  }
+
+  async createJob(manifest: K8sJobManifest): Promise<K8sJobResponse> {
+    const ns = encodeURIComponent(manifest.metadata.namespace);
+    const resp = await this.k8sRequest(`/apis/batch/v1/namespaces/${ns}/jobs`, {
+      method: 'POST',
+      body: manifest,
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`Kubernetes create Job failed (${resp.status}): ${text}`);
+    }
+    return JSON.parse(text) as K8sJobResponse;
+  }
+
+  async getJob(jobName: string): Promise<K8sJobResponse> {
+    const ns = encodeURIComponent(this.config.namespace);
+    const name = encodeURIComponent(jobName);
+    const resp = await this.k8sRequest(`/apis/batch/v1/namespaces/${ns}/jobs/${name}`);
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`Kubernetes get Job '${jobName}' failed (${resp.status}): ${text}`);
+    }
+    return JSON.parse(text) as K8sJobResponse;
+  }
+
+  async deleteJob(jobName: string): Promise<void> {
+    const ns = encodeURIComponent(this.config.namespace);
+    const name = encodeURIComponent(jobName);
+    const resp = await this.k8sRequest(
+      `/apis/batch/v1/namespaces/${ns}/jobs/${name}?propagationPolicy=Background`,
+      { method: 'DELETE' },
+    );
+    if (!resp.ok && resp.status !== 404) {
+      const text = await resp.text();
+      throw new Error(`Kubernetes delete Job '${jobName}' failed (${resp.status}): ${text}`);
+    }
+  }
+
+  async getJobPodInfo(jobName: string): Promise<{
+    podName?: string;
+    exitCode?: number;
+    reason?: string;
+    message?: string;
+  }> {
+    const ns = encodeURIComponent(this.config.namespace);
+    const selector = encodeURIComponent(`job-name=${jobName}`);
+    const resp = await this.k8sRequest(
+      `/api/v1/namespaces/${ns}/pods?labelSelector=${selector}`,
+    );
+    if (!resp.ok) return {};
+    const list = JSON.parse(await resp.text()) as K8sPodListResponse;
+    const pod = list.items?.[0];
+    if (!pod) return {};
+    const podName = pod.metadata?.name;
+    const terminated = pod.status?.containerStatuses?.[0]?.state?.terminated;
+    return {
+      ...(podName !== undefined ? { podName } : {}),
+      ...(terminated?.exitCode !== undefined ? { exitCode: terminated.exitCode } : {}),
+      ...(terminated?.reason !== undefined ? { reason: terminated.reason } : {}),
+      ...(terminated?.message !== undefined ? { message: terminated.message } : {}),
+    };
+  }
+
+  async getPodLogs(podName: string): Promise<string> {
+    const ns = encodeURIComponent(this.config.namespace);
+    const name = encodeURIComponent(podName);
+    const resp = await this.k8sRequest(
+      `/api/v1/namespaces/${ns}/pods/${name}/log?container=boty-kernel`,
+    );
+    if (!resp.ok) return '';
+    return resp.text();
+  }
+
+  /**
+   * Launch an isolated headless `boty-kernel run` Job on GKE Autopilot, wait
+   * for completion (or clean up on timeout), and return exit status + summary.
+   */
+  async runJob(req: GkeBotyJobRequest): Promise<GkeBotyJobResult> {
+    const suffix = randomBytes(3).toString('hex');
+    const prefix = sanitizeK8sName(`boty-${req.ticketId}-${req.role}`, 56);
+    const jobName = `${prefix}-${suffix}`;
+    const manifest = buildBotyJobManifest(jobName, req, this.config);
+
+    await this.createJob(manifest);
+
+    const timeoutMs = req.timeoutMs ?? this.config.defaultTimeoutMs;
+    const deadline = Date.now() + timeoutMs;
+
+    let finalState: 'succeeded' | 'failed' | 'timed_out' = 'timed_out';
+    let failureReason: string | undefined;
+
+    while (Date.now() < deadline) {
+      const job = await this.getJob(jobName);
+      const classification = classifyJobStatus(job);
+      if (classification.state === 'succeeded') {
+        finalState = 'succeeded';
+        break;
+      }
+      if (classification.state === 'failed') {
+        finalState = 'failed';
+        failureReason = classification.reason;
+        break;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise<void>(resolve => {
+        setTimeout(resolve, Math.min(this.config.pollIntervalMs, remaining));
+      });
+    }
+
+    if (finalState === 'timed_out') {
+      await this.deleteJob(jobName).catch(() => undefined);
+      return {
+        jobName,
+        namespace: this.config.namespace,
+        status: 'timed_out',
+        output: '',
+        logs: '',
+        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        error: `GKE Job '${jobName}' timed out after ${timeoutMs}ms and was cleaned up`,
+      };
+    }
+
+    const podInfo = await this.getJobPodInfo(jobName);
+    const logs = podInfo.podName ? await this.getPodLogs(podInfo.podName) : '';
+    const parsed = parseBotyKernelLogs(logs);
+
+    const exitCode =
+      podInfo.exitCode ?? (finalState === 'succeeded' ? 0 : 1);
+
+    const error =
+      finalState === 'failed'
+        ? parsed.error ??
+          podInfo.message ??
+          podInfo.reason ??
+          failureReason ??
+          `GKE Job '${jobName}' failed with exit code ${exitCode}`
+        : parsed.error;
+
+    return {
+      jobName,
+      namespace: this.config.namespace,
+      status: finalState,
+      exitCode,
+      output: parsed.output,
+      logs,
+      usage: parsed.usage,
+      ...(parsed.stopReason !== undefined ? { stopReason: parsed.stopReason } : {}),
+      ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
+      ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
+      ...(error !== undefined ? { error } : {}),
+    };
+  }
+}
+
+export interface GkeBotyRuntimeOptions {
+  runner: GkeBotyRunner;
+  ticketId: string;
+  role: string;
+  model: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+}
+
+/**
+ * Runtime adapter that executes each DAG node inside an isolated GKE Autopilot
+ * `boty-kernel run` Job pod, so DagExecutor can run unchanged.
+ */
+export class GkeBotyRuntime implements Runtime {
+  private readonly runner: GkeBotyRunner;
+  private readonly ticketId: string;
+  private readonly role: string;
+  private readonly model: string;
+  private readonly baseUrl?: string;
+  private readonly timeoutMs?: number;
+
+  constructor(options: GkeBotyRuntimeOptions) {
+    this.runner = options.runner;
+    this.ticketId = options.ticketId;
+    this.role = options.role;
+    this.model = options.model;
+    if (options.baseUrl !== undefined) this.baseUrl = options.baseUrl;
+    if (options.timeoutMs !== undefined) this.timeoutMs = options.timeoutMs;
+  }
+
+  getName(): string {
+    return 'gke-boty';
+  }
+
+  getModel(): string {
+    return this.model;
+  }
+
+  async complete(request: CompletionRequest): Promise<CompletionResponse> {
+    const task = request.messages.map(m => m.content).join('\n\n');
+    const result = await this.runner.runJob({
+      ticketId: this.ticketId,
+      role: this.role,
+      task,
+      model: this.model,
+      ...(this.baseUrl !== undefined ? { baseUrl: this.baseUrl } : {}),
+      ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
+    });
+
+    if (result.status !== 'succeeded') {
+      throw new Error(
+        result.error ?? `GKE boty job '${result.jobName}' ended with status ${result.status}`,
+      );
+    }
+
+    return {
+      content: result.output,
+      usage: result.usage,
+    };
+  }
+
+  async streamComplete(
+    request: CompletionRequest,
+    onEvent: (event: StreamEvent) => void,
+  ): Promise<CompletionResponse> {
+    const response = await this.complete(request);
+    if (response.content.length > 0) {
+      onEvent({
+        type: 'token',
+        timestamp: Date.now(),
+        data: { token: response.content, index: 0 },
+      });
+    }
+    onEvent({
+      type: 'usage',
+      timestamp: Date.now(),
+      data: response.usage,
+    });
+    return response;
+  }
+}

@@ -58,6 +58,13 @@ jobs:
           docker push "${IMAGE}"
           echo "UI_IMAGE=${IMAGE}" >> $GITHUB_ENV
 
+      - name: Build and push boty-kernel image
+        run: |
+          IMAGE="${{ env.ARTIFACT_REGISTRY }}/${{ env.GCP_PROJECT_ID }}/factory/boty-kernel:${{ github.sha }}"
+          docker build -f Dockerfile.boty-kernel -t "${IMAGE}" .
+          docker push "${IMAGE}"
+          echo "BOTY_KERNEL_IMAGE=${IMAGE}" >> $GITHUB_ENV
+
       - name: Deploy sandbox job
         run: |
           gcloud run jobs deploy factory-sandbox \
@@ -100,7 +107,7 @@ jobs:
             --task-timeout=168h \
             --command=/run-ticket-entrypoint.sh \
             --set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest,CLAUDE_CODE_OAUTH_TOKEN=CLAUDE_CODE_OAUTH_TOKEN:latest,NOTION_TOKEN=NOTION_TOKEN:latest \
-            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts,HF_MONTHLY_CAP_USD=50
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts,HF_MONTHLY_CAP_USD=50,BOTY_KERNEL_IMAGE=${{ env.BOTY_KERNEL_IMAGE }}
 
       - name: Deploy UI service
         run: |
@@ -116,3 +123,21 @@ jobs:
             --ingress=all \
             --no-allow-unauthenticated \
             --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts
+
+      - name: Deploy boty-gateway service
+        run: |
+          gcloud run deploy boty-gateway \
+            --project=${{ env.GCP_PROJECT_ID }} \
+            --region=${{ env.GCP_REGION }} \
+            --image="${{ env.BOTY_KERNEL_IMAGE }}" \
+            --service-account=factory-runner@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com \
+            --cpu=1 \
+            --memory=1Gi \
+            --min-instances=0 \
+            --max-instances=2 \
+            --timeout=3600 \
+            --ingress=all \
+            --no-allow-unauthenticated \
+            --args="serve,--sessions-dir,/sessions" \
+            --set-secrets=HF_TOKEN=HF_TOKEN:latest \
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},RUST_LOG=info
