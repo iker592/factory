@@ -1,6 +1,11 @@
 /**
- * Usage tracking and cost accounting with budget guard
+ * Usage tracking and cost accounting with budget guard.
+ * Hugging Face models are priced from hf-prices.ts. This in-memory guard
+ * is per process; the monthly cap is HfSpendGuard.
  */
+
+import { HF_PRICES } from './hf-prices.js';
+import { priceModelCall } from './hf-spend.js';
 
 export interface UsageRecord {
   timestamp: number;
@@ -25,28 +30,16 @@ interface ModelPricing {
 }
 
 /**
- * Rough pricing estimates (as of Dec 2026)
- * These are approximations - actual pricing varies by provider and time
+ * Non-HF prices. HF router models are priced only from hf-prices.ts.
  */
 const MODEL_PRICING: Record<string, ModelPricing> = {
-  // HuggingFace Router + Together (open weights)
-  'Qwen/Qwen4-35B-A3B': {
-    inputPer1M: 0.4,
-    outputPer1M: 0.4,
-    cachedInputPer1M: 0.1,
-  },
-  'deepseek-ai/DeepSeek-V4.1-Flash-1017': {
-    inputPer1M: 0.2,
-    outputPer1M: 0.2,
-    cachedInputPer1M: 0.05,
-  },
-  // Claude Opus 5.5 (Anthropic API)
+  // Claude Opus 5.5 is subscription spend, not the HF ledger.
   'claude-opus-5-5': {
     inputPer1M: 15.0,
     outputPer1M: 75.0,
     cachedInputPer1M: 1.5,
   },
-  // Default fallback
+  // Default fallback for models that are not in hf-prices.ts
   'default': {
     inputPer1M: 1.0,
     outputPer1M: 2.0,
@@ -63,6 +56,13 @@ export function estimateCost(
   completionTokens: number,
   cachedTokens: number
 ): number {
+  if (HF_PRICES.models[model] !== undefined) {
+    return priceModelCall(model, {
+      inputTokens: promptTokens,
+      outputTokens: completionTokens,
+      cachedInputTokens: cachedTokens,
+    });
+  }
   const pricing = MODEL_PRICING[model] ?? MODEL_PRICING['default']!;
   
   const uncachedPromptTokens = promptTokens - cachedTokens;

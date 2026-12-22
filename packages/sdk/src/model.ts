@@ -63,11 +63,11 @@ export class OpenAIModel implements Model {
 
 export function createModelFromEnv(): Model {
   const baseURL = process.env['FACTORY_BASE_URL'] ?? 'https://api.openai.com/v1';
-  const apiKey = process.env['FACTORY_API_KEY'];
+  const apiKey = process.env['FACTORY_API_KEY'] ?? process.env['HF_TOKEN'];
   const model = process.env['FACTORY_MODEL'] ?? 'gpt-4o-mini';
 
   if (!apiKey) {
-    throw new Error('FACTORY_API_KEY environment variable is required');
+    throw new Error('FACTORY_API_KEY or HF_TOKEN environment variable is required');
   }
 
   return new OpenAIModel(baseURL, apiKey, model);

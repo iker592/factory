@@ -52,7 +52,7 @@ export interface NodeExecution {
 
 export interface DagExecutionEvent {
   timestamp: number;
-  type: 'node_start' | 'node_complete' | 'node_failed' | 'dag_start' | 'dag_complete' | 'dag_failed';
+  type: 'node_start' | 'node_complete' | 'node_failed' | 'dag_start' | 'dag_complete' | 'dag_failed' | 'model_call' | 'run_done';
   nodeId?: string;
   data?: Record<string, unknown>;
 }

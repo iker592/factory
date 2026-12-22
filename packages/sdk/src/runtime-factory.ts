@@ -26,7 +26,7 @@ export class RuntimeFactory {
     }
 
     if (config.runtime === 'boty') {
-      const apiKey = process.env[config.apiKeyEnvVar];
+      const apiKey = process.env[config.apiKeyEnvVar] ?? process.env['HF_TOKEN'];
       if (!apiKey) {
         throw new Error(`API key not found in environment variable: ${config.apiKeyEnvVar}`);
       }

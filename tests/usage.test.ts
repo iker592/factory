@@ -7,20 +7,21 @@ describe('Usage Tracking', () => {
     it('should estimate cost for Qwen model', () => {
       const cost = estimateCost('Qwen/Qwen4-35B-A3B', 1000, 500, 0);
       
-      // Input: 1000 tokens * $0.4/1M = $0.0004
-      // Output: 500 tokens * $0.4/1M = $0.0002
-      // Total: $0.0006
-      expect(cost).toBeCloseTo(0.0006, 6);
+      // Pinned primeintellect fp8: input $0.06/1M, output $0.36/1M
+      // Input: 1000 * 0.06 / 1M = 0.00006
+      // Output: 500 * 0.36 / 1M = 0.00018
+      // Total: 0.00024
+      expect(cost).toBeCloseTo(0.00024, 8);
     });
 
     it('should estimate cost with cached tokens', () => {
       const cost = estimateCost('Qwen/Qwen4-35B-A3B', 1000, 500, 600);
       
-      // Uncached input: 400 tokens * $0.4/1M = $0.00016
-      // Cached: 600 tokens * $0.1/1M = $0.00006
-      // Output: 500 tokens * $0.4/1M = $0.0002
-      // Total: $0.00042
-      expect(cost).toBeCloseTo(0.00042, 6);
+      // Uncached input: 400 * 0.06 / 1M = 0.000024
+      // Cached: 600 * 0.003 / 1M = 0.0000018
+      // Output: 500 * 0.36 / 1M = 0.00018
+      // Total: 0.0002058
+      expect(cost).toBeCloseTo(0.0002058, 8);
     });
 
     it('should estimate cost for Claude Opus', () => {
