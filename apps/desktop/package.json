@@ -1,0 +1,22 @@
+{
+  "name": "@factory/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Thin macOS Electron desktop shell for cloud Boty",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "npm run build && electron .",
+    "start": "electron .",
+    "test": "vitest run",
+    "dist:mac": "npm run build && electron-builder --mac --config electron-builder.yml"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
