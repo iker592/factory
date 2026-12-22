@@ -270,3 +270,41 @@ def test_real_boty_kernel_if_present(tmp_path: Path) -> None:
         assert res.wall_clock_ms > 0
         assert res.startup_ms > 0
         assert res.cost_usd > 0
+
+
+def test_temperature_is_forwarded_to_both_harnesses(tmp_path: Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    task = _make_synthetic_task(tasks_root, "temp-check", "TEMP_OK")
+    mock_boty = _make_mock_boty_binary(tmp_path / "mock-boty-kernel")
+
+    seen_temperatures: list[Any] = []
+
+    def responder(body: dict[str, Any], _call_index: int) -> MockTurnResponse:
+        seen_temperatures.append(body.get("temperature"))
+        return MockTurnResponse(content="Done.", prompt_tokens=100, completion_tokens=10)
+
+    with MockOpenAIServer(responder=responder) as srv:
+        cfg = BenchConfig(
+            api_base=srv.base_url,
+            model="Qwen/Qwen4-35B-A3B:primeintellect",
+            boty_bin=str(mock_boty),
+            max_total_usd=5.0,
+            max_turns=3,
+        )
+        summary = run_benchmark([task], cfg)
+        assert summary.temperature == 0.0
+        assert seen_temperatures == [0.0, 0.0]
+
+    seen_temperatures.clear()
+    with MockOpenAIServer(responder=responder) as srv:
+        cfg = BenchConfig(
+            api_base=srv.base_url,
+            model="Qwen/Qwen4-35B-A3B:primeintellect",
+            boty_bin=str(mock_boty),
+            max_total_usd=5.0,
+            max_turns=3,
+            temperature=0.25,
+        )
+        summary = run_benchmark([task], cfg)
+        assert summary.temperature == 0.25
+        assert seen_temperatures == [0.25, 0.25]

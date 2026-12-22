@@ -37,6 +37,7 @@ class BenchConfig:
     max_total_usd: float = DEFAULT_MAX_TOTAL_USD
     max_turns: int = 25
     timeout_s: int = 120
+    temperature: float | None = 0.0
     harnesses: tuple[str, ...] = ALL_HARNESSES
     dry_run: bool = False
     mock: bool = False
@@ -78,6 +79,7 @@ class BenchmarkSummary:
     harnesses: list[str]
     task_ids: list[str]
     results: list[TaskRunResult]
+    temperature: float | None = 0.0
 
 
 REPO_ROOT_DEPTH = 4
@@ -213,6 +215,8 @@ def run_single_task(
         "max_cost_usd": max(0.0, remaining_budget_usd),
         "default_timeout_s": config.timeout_s,
     }
+    if config.temperature is not None:
+        run_cfg["temperature"] = config.temperature
     if api_key:
         run_cfg["api_key"] = api_key
 
@@ -353,4 +357,5 @@ def run_benchmark(
         harnesses=list(config.harnesses),
         task_ids=[t.task_id for t in tasks],
         results=results,
+        temperature=config.temperature,
     )

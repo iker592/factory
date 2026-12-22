@@ -75,6 +75,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Default bash tool timeout in seconds (default: 120)",
     )
     parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        help="Sampling temperature passed to both harnesses (default: 0.0)",
+    )
+    parser.add_argument(
         "--harnesses",
         default=",".join(ALL_HARNESSES),
         help="Comma-separated harnesses to run: boty,baseline (default: boty,baseline)",
@@ -143,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_total_usd=args.max_total_usd,
                 max_turns=args.max_turns,
                 timeout_s=args.timeout_s,
+                temperature=args.temperature,
                 harnesses=harnesses,
                 dry_run=False,
                 mock=True,
@@ -157,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             max_total_usd=args.max_total_usd,
             max_turns=args.max_turns,
             timeout_s=args.timeout_s,
+            temperature=args.temperature,
             harnesses=harnesses,
             dry_run=args.dry_run,
         )
