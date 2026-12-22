@@ -7,6 +7,7 @@ import {
   proxyStreamSession,
   resolveGatewayToken,
   resolveGatewayUrl,
+  sanitizeCreateSessionBody,
   type FetchLike,
 } from './gateway-proxy';
 
@@ -108,6 +109,22 @@ describe('isValidSessionId', () => {
   });
 });
 
+describe('sanitizeCreateSessionBody', () => {
+  it('strips untrusted fields and clamps ticket_ttl_secs', () => {
+    expect(sanitizeCreateSessionBody(undefined)).toEqual({ ticket_ttl_secs: 3600 });
+    expect(
+      sanitizeCreateSessionBody({
+        workdir: '/etc',
+        session_dir: '/tmp/pwn',
+        config: { base_url: 'https://evil.example', max_cost_usd: 99999 },
+        ticket_ttl_secs: 999999,
+      }),
+    ).toEqual({ ticket_ttl_secs: 3600 });
+    expect(sanitizeCreateSessionBody({ ticket_ttl_secs: 10 })).toEqual({ ticket_ttl_secs: 60 });
+    expect(sanitizeCreateSessionBody({ ticket_ttl_secs: 600 })).toEqual({ ticket_ttl_secs: 600 });
+  });
+});
+
 describe('gateway proxy handlers', () => {
   const baseEnv = {
     BOTY_GATEWAY_URL: 'https://boty-gateway.run.app',
@@ -134,10 +151,17 @@ describe('gateway proxy handlers', () => {
       ),
     );
 
-    const res = await proxyCreateSession({ ticket_ttl_secs: 600 }, {
-      env: baseEnv,
-      fetchImpl: fetchMock,
-    });
+    const res = await proxyCreateSession(
+      {
+        ticket_ttl_secs: 600,
+        workdir: '/should-be-stripped',
+        config: { base_url: 'https://evil.example' },
+      },
+      {
+        env: baseEnv,
+        fetchImpl: fetchMock,
+      },
+    );
 
     expect(res.status).toBe(201);
     const data = (await res.json()) as { session_id: string; ticket: string; stream_url: string };
@@ -148,6 +172,7 @@ describe('gateway proxy handlers', () => {
     const [url, init] = fetchMock.mock.calls[0] ?? [];
     expect(url).toBe('https://boty-gateway.run.app/api/sessions');
     expect(init?.headers).toMatchObject({ Authorization: 'Bearer test-token' });
+    expect(init?.body).toBe(JSON.stringify({ ticket_ttl_secs: 600 }));
   });
 
   it('proxyCreateSession returns 502 UNREACHABLE on network error', async () => {

@@ -67,6 +67,7 @@ export function BotyConsole({
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const eventSourcesRef = useRef<Map<string, EventSource>>(new Map());
+  const receivedCountsRef = useRef<Map<string, number>>(new Map());
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
 
   const activeSession: BotySessionState | null = state.activeSessionId
@@ -81,19 +82,40 @@ export function BotyConsole({
     }
   }, []);
 
-  const openStream = useCallback((sessionId: string, streamUrl: string): void => {
+  const openStream = useCallback((sessionId: string, streamUrl: string, expiresAtMs: number): void => {
     closeStream(sessionId);
-    dispatch({ type: 'SET_CONNECTION_STATE', sessionId, connectionState: 'connecting' });
+    dispatch({
+      type: 'SET_CONNECTION_STATE',
+      sessionId,
+      connectionState: 'connecting',
+      ticketExpired: false,
+    });
 
+    let remainingToSkip = receivedCountsRef.current.get(sessionId) ?? 0;
     const source = new EventSource(streamUrl);
     eventSourcesRef.current.set(sessionId, source);
 
     source.onopen = (): void => {
-      dispatch({ type: 'SET_CONNECTION_STATE', sessionId, connectionState: 'connected' });
+      dispatch({
+        type: 'SET_CONNECTION_STATE',
+        sessionId,
+        connectionState: 'connected',
+        ticketExpired: false,
+      });
     };
 
-    source.onerror = (): void => {
-      dispatch({ type: 'SET_CONNECTION_STATE', sessionId, connectionState: 'error' });
+    source.onerror = (event: Event): void => {
+      // Kernel `event: error` SSE frames are dispatched as MessageEvent with `.data`
+      // on EventSource and must not tear down a healthy stream connection.
+      if (event instanceof MessageEvent || ('data' in event && typeof event.data === 'string')) {
+        return;
+      }
+      dispatch({
+        type: 'SET_CONNECTION_STATE',
+        sessionId,
+        connectionState: 'error',
+        ticketExpired: Date.now() >= expiresAtMs,
+      });
       source.close();
       eventSourcesRef.current.delete(sessionId);
     };
@@ -103,6 +125,11 @@ export function BotyConsole({
         const messageEvent = rawEvent as MessageEvent<string>;
         const parsed = parseKernelEvent(messageEvent.data);
         if (!parsed) return;
+        if (remainingToSkip > 0) {
+          remainingToSkip -= 1;
+          return;
+        }
+        receivedCountsRef.current.set(sessionId, (receivedCountsRef.current.get(sessionId) ?? 0) + 1);
         dispatch({
           type: 'KERNEL_EVENT',
           sessionId,
@@ -150,7 +177,7 @@ export function BotyConsole({
         streamUrl: created.stream_url,
         expiresAtMs: created.expires_at_ms,
       });
-      openStream(created.session_id, created.stream_url);
+      openStream(created.session_id, created.stream_url, created.expires_at_ms);
     } catch {
       setGlobalError('Network error while creating Boty session.');
     } finally {
@@ -160,6 +187,7 @@ export function BotyConsole({
 
   const handleCloseSession = useCallback((sessionId: string): void => {
     closeStream(sessionId);
+    receivedCountsRef.current.delete(sessionId);
     dispatch({ type: 'CLOSE_SESSION', sessionId });
   }, [closeStream]);
 
@@ -174,7 +202,15 @@ export function BotyConsole({
     dispatch({ type: 'SUBMIT_PROMPT', sessionId, content: trimmed });
 
     if (!eventSourcesRef.current.has(sessionId)) {
-      openStream(sessionId, activeSession.streamUrl);
+      if (Date.now() >= activeSession.expiresAtMs) {
+        dispatch({
+          type: 'SESSION_ERROR',
+          sessionId,
+          message: 'Stream ticket has expired. Please start a new session.',
+        });
+        return;
+      }
+      openStream(sessionId, activeSession.streamUrl, activeSession.expiresAtMs);
     }
 
     try {
@@ -366,14 +402,32 @@ export function BotyConsole({
 
                 {activeSession.connectionState === 'error' && (
                   <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
-                    <span>Event stream disconnected.</span>
-                    <button
-                      type="button"
-                      onClick={() => openStream(activeSession.id, activeSession.streamUrl)}
-                      className="rounded border border-amber-400 bg-white px-2 py-0.5 font-medium hover:bg-amber-100"
-                    >
-                      Reconnect
-                    </button>
+                    {activeSession.ticketExpired ? (
+                      <>
+                        <span>Stream ticket expired. Start a new session to continue streaming.</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCreateSession()}
+                          disabled={creatingSession}
+                          className="rounded border border-amber-400 bg-white px-2 py-0.5 font-medium hover:bg-amber-100 disabled:opacity-50"
+                        >
+                          + New session
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span>Event stream disconnected.</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openStream(activeSession.id, activeSession.streamUrl, activeSession.expiresAtMs)
+                          }
+                          className="rounded border border-amber-400 bg-white px-2 py-0.5 font-medium hover:bg-amber-100"
+                        >
+                          Reconnect
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
 

@@ -20,6 +20,21 @@ const METADATA_IDENTITY_BASE =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity';
 
 const DEFAULT_METADATA_TIMEOUT_MS = 5_000;
+const DEFAULT_TICKET_TTL_SECS = 3_600;
+const MIN_TICKET_TTL_SECS = 60;
+const MAX_TICKET_TTL_SECS = 3_600;
+
+export function sanitizeCreateSessionBody(
+  body: Record<string, unknown> | undefined,
+): { ticket_ttl_secs: number } {
+  const rawTtl = body?.ticket_ttl_secs;
+  if (typeof rawTtl === 'number' && Number.isFinite(rawTtl)) {
+    const rounded = Math.floor(rawTtl);
+    const clamped = Math.min(MAX_TICKET_TTL_SECS, Math.max(MIN_TICKET_TTL_SECS, rounded));
+    return { ticket_ttl_secs: clamped };
+  }
+  return { ticket_ttl_secs: DEFAULT_TICKET_TTL_SECS };
+}
 
 function jsonError(
   status: number,
@@ -198,6 +213,7 @@ export async function proxyCreateSession(
   if (!auth.ok) return auth.response;
 
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const sanitizedBody = sanitizeCreateSessionBody(body);
   let upstream: Response;
   try {
     upstream = await fetchImpl(`${auth.gatewayUrl}/api/sessions`, {
@@ -206,7 +222,7 @@ export async function proxyCreateSession(
         Authorization: `Bearer ${auth.token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(body ?? {}),
+      body: JSON.stringify(sanitizedBody),
     });
   } catch {
     return jsonError(502, 'UNREACHABLE', 'Failed to reach boty-gateway while creating session.');

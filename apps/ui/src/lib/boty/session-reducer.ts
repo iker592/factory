@@ -104,12 +104,14 @@ export interface BotySessionState {
   createdAtMs: number;
   status: SessionStatus;
   connectionState: ConnectionState;
+  ticketExpired: boolean;
   items: ConversationItem[];
   meter: MeterSnapshot | null;
   doneInfo: DoneSnapshot | null;
   lastError: string | null;
   transcriptEdits: TranscriptEditRecord[];
   rawEvents: RawEventRecord[];
+  receivedKernelEventCount: number;
   nextEventSeq: number;
 }
 
@@ -131,7 +133,12 @@ export type BotyAction =
     }
   | { type: 'SELECT_SESSION'; sessionId: string }
   | { type: 'CLOSE_SESSION'; sessionId: string }
-  | { type: 'SET_CONNECTION_STATE'; sessionId: string; connectionState: ConnectionState }
+  | {
+      type: 'SET_CONNECTION_STATE';
+      sessionId: string;
+      connectionState: ConnectionState;
+      ticketExpired?: boolean;
+    }
   | { type: 'SUBMIT_PROMPT'; sessionId: string; content: string; nowMs?: number }
   | { type: 'CANCEL_REQUESTED'; sessionId: string }
   | { type: 'SESSION_ERROR'; sessionId: string; message: string }
@@ -204,6 +211,7 @@ function applyKernelEvent(
   const base: BotySessionState = {
     ...session,
     rawEvents,
+    receivedKernelEventCount: session.receivedKernelEventCount + 1,
     nextEventSeq: seq + 1,
   };
 
@@ -379,12 +387,14 @@ export function botyConsoleReducer(
         createdAtMs: nowMs,
         status: 'connecting',
         connectionState: 'connecting',
+        ticketExpired: false,
         items: [],
         meter: null,
         doneInfo: null,
         lastError: null,
         transcriptEdits: [],
         rawEvents: [],
+        receivedKernelEventCount: 0,
         nextEventSeq: 1,
       };
       return {
@@ -431,6 +441,7 @@ export function botyConsoleReducer(
         return {
           ...session,
           connectionState: action.connectionState,
+          ticketExpired: action.ticketExpired ?? session.ticketExpired,
           status: nextStatus,
         };
       });
