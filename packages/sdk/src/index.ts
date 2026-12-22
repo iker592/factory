@@ -54,6 +54,17 @@ export {
 } from './hf-spend.js';
 export { runGuardedTicket, runTicketDag, defaultTicketDag, createFirestoreTicketGuard } from './ticket-runner.js';
 export { createFirestoreSpendLedger } from './spend-firestore.js';
+export {
+  FirestoreEventSink,
+  FirestoreRunStore,
+  CloudStorageTranscriptStore,
+  createFirestoreEventSink,
+  createFirestoreRunStore,
+  createFirestoreRunPersistence,
+  createCloudStorageTranscriptStore,
+} from './storage-gcp.js';
+export type { RunStore, RunSummaryDoc, RunStatus } from './storage-gcp.js';
+export type { BoardEvent as StorageBoardEvent, EventSink, TranscriptStore, StreamChunk } from './storage.js';
 export type { PricedCall, SpendDecision } from './hf-spend.js';
 export type { TicketRunDeps, TicketDagDeps, TicketRunResult } from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';

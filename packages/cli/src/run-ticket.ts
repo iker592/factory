@@ -3,10 +3,37 @@
  * Refuses the ticket when month-to-date HF spend plus the next call's
  * estimate would pass the monthly cap. The executor is built with hfSpend,
  * so a running DAG stops with run_done when a later call would pass the cap.
+ *
+ * Production deps persist runs/{runId} + events to Firestore and upload
+ * node results to gs://iker-factory-transcripts (or GCS_BUCKET).
  */
 
-import { DagValidator, RuntimeFactory, createFirestoreTicketGuard, defaultTicketDag, runTicketDag } from '@factory/sdk';
-import type { Runtime, TicketDagDeps, TicketRunResult } from '@factory/sdk';
+import {
+  DagValidator,
+  RuntimeFactory,
+  createCloudStorageTranscriptStore,
+  createFirestoreRunPersistence,
+  createFirestoreTicketGuard,
+  defaultTicketDag,
+  runTicketDag,
+} from '@factory/sdk';
+import type {
+  EventSink,
+  Runtime,
+  RunStore,
+  TicketDagDeps,
+  TicketRunResult,
+  TranscriptStore,
+} from '@factory/sdk';
+
+export interface ProductionStorageFactories {
+  createRunPersistence?: () => Promise<{ eventSink: EventSink; runStore: RunStore }>;
+  createTranscriptStore?: () => Promise<TranscriptStore>;
+  createGuard?: (events?: EventSink) => Promise<{
+    guard: TicketDagDeps['guard'];
+    nextCall: TicketDagDeps['nextCall'];
+  }>;
+}
 
 export async function runTicket(ticketId: string, deps?: TicketDagDeps): Promise<TicketRunResult> {
   const resolved = deps ?? await productionDeps(ticketId);
@@ -20,18 +47,33 @@ export async function runTicket(ticketId: string, deps?: TicketDagDeps): Promise
       estimateUsd: result.estimateUsd,
       capUsd: result.capUsd,
     }));
-  } else if (result.stoppedReason === 'budget_exceeded') {
+  } else if (!result.success) {
     console.log(JSON.stringify({
       ticketId: result.ticketId,
       started: true,
-      stoppedReason: result.stoppedReason,
+      success: false,
+      ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
     }));
   }
   return result;
 }
 
-async function productionDeps(ticketId: string): Promise<TicketDagDeps> {
-  const guardDeps = await createFirestoreTicketGuard();
+/**
+ * Build production TicketDagDeps: Firestore runs + events, GCS transcripts.
+ * Factories are injectable for unit tests (no live GCP).
+ */
+export async function productionDeps(
+  ticketId: string,
+  factories: ProductionStorageFactories = {},
+): Promise<TicketDagDeps> {
+  const createPersistence = factories.createRunPersistence ?? createFirestoreRunPersistence;
+  const createTranscripts = factories.createTranscriptStore ?? createCloudStorageTranscriptStore;
+  const createGuard = factories.createGuard ?? createFirestoreTicketGuard;
+
+  const { eventSink, runStore } = await createPersistence();
+  const transcriptStore = await createTranscripts();
+  const guardDeps = await createGuard(eventSink);
+
   const dag = defaultTicketDag(ticketId);
   const validation = new DagValidator().validate(dag);
   if (!validation.valid) {
@@ -49,8 +91,17 @@ async function productionDeps(ticketId: string): Promise<TicketDagDeps> {
     dag,
     roleRuntimes,
     repoPath: process.env['REPO_PATH'] ?? '/workspace/repo',
+    // Local JSONL remains as a debug mirror; Firestore is the durable board.
     boardPath: process.env['BOARD_PATH'] ?? '/tmp/factory-board.jsonl',
+    eventSink,
+    transcriptStore,
+    runStore,
   };
+}
+
+/** True when the CLI should exit non-zero for this ticket result. */
+export function shouldExitNonZero(result: TicketRunResult): boolean {
+  return !result.started || result.success === false;
 }
 
 // CLI entry point
@@ -61,8 +112,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exit(1);
   }
 
-  runTicket(ticketId).catch(err => {
-    console.error('Run ticket failed:', err);
-    process.exit(1);
-  });
+  runTicket(ticketId)
+    .then(result => {
+      if (shouldExitNonZero(result)) {
+        process.exitCode = 1;
+      }
+    })
+    .catch(err => {
+      console.error('Run ticket failed:', err);
+      process.exit(1);
+    });
 }

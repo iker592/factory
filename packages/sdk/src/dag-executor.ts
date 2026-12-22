@@ -9,6 +9,7 @@ import type {
 import type { Runtime } from './runtime.js';
 import { HfSpendGuard, type SpendDecision } from './hf-spend.js';
 import type { TokenCounts } from './hf-prices.js';
+import type { BoardEvent, EventSink, TranscriptStore } from './storage.js';
 
 export interface DagAgent {
   run(task: string, fileScope: string[], inputs: string[]): Promise<{
@@ -27,6 +28,12 @@ export interface DagExecutorConfig {
   repoPath: string;
   boardPath: string;
   roleRuntimes: Map<string, Runtime>;
+  /** When set, board events are also appended to this sink (Firestore in production). */
+  eventSink?: EventSink;
+  /** When set with runId, node results are uploaded (GCS in production). */
+  transcriptStore?: TranscriptStore;
+  /** Run id for EventSink / TranscriptStore. Defaults to hfSpend.runId when present. */
+  runId?: string;
   /** When set, each model call is priced and the DAG stops at the monthly cap. */
   hfSpend?: {
     guard: HfSpendGuard;
@@ -57,6 +64,10 @@ export class DagExecutor {
     this.config = config;
   }
 
+  private resolveRunId(): string | undefined {
+    return this.config.runId ?? this.config.hfSpend?.runId;
+  }
+
   async execute(dag: DagSpec): Promise<DagExecutionResult> {
     const nodeExecutions = new Map<string, NodeExecution>();
     const events: DagExecutionEvent[] = [];
@@ -70,7 +81,7 @@ export class DagExecutor {
       });
     }
 
-    await this.postEvent(events, {
+    await this.postEvent(events, control, {
       timestamp: Date.now(),
       type: 'dag_start',
       data: { totalNodes: dag.nodes.length },
@@ -174,7 +185,7 @@ export class DagExecutor {
         estimateUsd: denial.estimateUsd,
         capUsd: denial.capUsd,
       });
-      await this.postEvent(events, {
+      await this.postEvent(events, control, {
         timestamp: Date.now(),
         type: 'run_done',
         data: {
@@ -196,7 +207,7 @@ export class DagExecutor {
       exec => exec.status === 'success' || exec.status === 'skipped'
     );
 
-    await this.postEvent(events, {
+    await this.postEvent(events, control, {
       timestamp: Date.now(),
       type: allSuccess ? 'dag_complete' : 'dag_failed',
       data: { 
@@ -228,7 +239,7 @@ export class DagExecutor {
       execution.error = `No runtime configured for role ${node.role}`;
       execution.endTime = Date.now();
       executions.set(node.id, execution);
-      await this.postEvent(events, {
+      await this.postEvent(events, control, {
         timestamp: Date.now(),
         type: 'node_failed',
         nodeId: node.id,
@@ -268,7 +279,7 @@ export class DagExecutor {
         execution.status = 'running';
         execution.startTime = Date.now();
         executions.set(node.id, execution);
-        await this.postEvent(events, {
+        await this.postEvent(events, control, {
           timestamp: Date.now(),
           type: 'node_start',
           nodeId: node.id,
@@ -277,11 +288,12 @@ export class DagExecutor {
       }
       execution.attempts = attempt;
       
+      const timer = this.timeout(node.budget.timeoutMs);
       try {
         const inputData = this.collectInputs(node, executions);
         const result = await Promise.race([
           agent.run(node.task, node.fileScope, inputData),
-          this.timeout(node.budget.timeoutMs),
+          timer.promise,
         ]);
 
         if (spend) {
@@ -300,7 +312,7 @@ export class DagExecutor {
             cachedInputTokens: usage.cachedTokens ?? 0,
           });
           reserved = false;
-          await this.postEvent(events, {
+          await this.postEvent(events, control, {
             timestamp: Date.now(),
             type: 'model_call',
             nodeId: node.id,
@@ -321,12 +333,13 @@ export class DagExecutor {
           execution.endTime = Date.now();
           executions.set(node.id, execution);
           
-          await this.postEvent(events, {
+          await this.postEvent(events, control, {
             timestamp: Date.now(),
             type: 'node_complete',
             nodeId: node.id,
             data: { attempts: attempt, output: result.output },
           });
+          await this.putNodeResult(node.id, execution);
           return;
         }
 
@@ -336,12 +349,13 @@ export class DagExecutor {
           execution.endTime = Date.now();
           executions.set(node.id, execution);
           
-          await this.postEvent(events, {
+          await this.postEvent(events, control, {
             timestamp: Date.now(),
             type: 'node_failed',
             nodeId: node.id,
             data: { attempts: attempt, error: result.output },
           });
+          await this.putNodeResult(node.id, execution);
         }
       } catch (error) {
         if (spend && reserved) {
@@ -352,13 +366,16 @@ export class DagExecutor {
         execution.endTime = Date.now();
         executions.set(node.id, execution);
         
-        await this.postEvent(events, {
+        await this.postEvent(events, control, {
           timestamp: Date.now(),
           type: 'node_failed',
           nodeId: node.id,
           data: { attempts: attempt, error: execution.error },
         });
+        await this.putNodeResult(node.id, execution);
         return;
+      } finally {
+        timer.clear();
       }
     }
   }
@@ -410,18 +427,76 @@ export class DagExecutor {
       .filter(output => output.length > 0);
   }
 
-  private async timeout(ms: number): Promise<never> {
-    return new Promise((_, reject) => {
-      setTimeout(() => reject(new Error('Timeout')), ms);
+  /**
+   * Race helper that clears its timer when the agent settles, so a 300s
+   * timeout does not keep the process alive after the node finishes.
+   */
+  private timeout(ms: number): { promise: Promise<never>; clear: () => void } {
+    let handle: ReturnType<typeof setTimeout> | undefined;
+    const promise = new Promise<never>((_, reject) => {
+      handle = setTimeout(() => reject(new Error('Timeout')), ms);
+      // Do not keep the event loop alive solely for this timer.
+      handle.unref();
+    });
+    return {
+      promise,
+      clear: (): void => {
+        if (handle !== undefined) clearTimeout(handle);
+      },
+    };
+  }
+
+  private async putNodeResult(nodeId: string, execution: NodeExecution): Promise<void> {
+    const store = this.config.transcriptStore;
+    const runId = this.resolveRunId();
+    if (!store || !runId) return;
+    await store.putResult(runId, nodeId, {
+      status: execution.status,
+      attempts: execution.attempts,
+      output: execution.output,
+      error: execution.error,
+      startTime: execution.startTime,
+      endTime: execution.endTime,
     });
   }
 
-  private async postEvent(events: DagExecutionEvent[], event: DagExecutionEvent): Promise<void> {
+  private async postEvent(
+    events: DagExecutionEvent[],
+    control: RunControl,
+    event: DagExecutionEvent,
+  ): Promise<void> {
     events.push(event);
+
+    if (event.type === 'node_failed') {
+      console.error(JSON.stringify({
+        type: 'node_failed',
+        nodeId: event.nodeId,
+        error: event.data?.['error'],
+        attempts: event.data?.['attempts'],
+      }));
+    }
     
     await fs.mkdir(dirname(this.config.boardPath), { recursive: true });
     const line = JSON.stringify(event) + '\n';
     await fs.appendFile(this.config.boardPath, line, 'utf-8');
+
+    // model_call / run_done are appended by HfSpendGuard when hfSpend is set.
+    const spendOwned = this.config.hfSpend !== undefined
+      && (event.type === 'model_call' || event.type === 'run_done');
+    const sink = this.config.eventSink;
+    const runId = this.resolveRunId();
+    if (sink && runId && !spendOwned) {
+      control.seq += 1;
+      const boardEvent: BoardEvent = {
+        runId,
+        seq: control.seq,
+        ts: new Date(event.timestamp).toISOString(),
+        kind: event.type,
+        ...(event.nodeId !== undefined ? { nodeId: event.nodeId } : {}),
+        ...(event.data !== undefined ? { data: event.data } : {}),
+      };
+      await sink.append(boardEvent);
+    }
   }
 
   private buildIncomingMap(dag: DagSpec): Map<string, string[]> {

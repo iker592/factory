@@ -45,7 +45,7 @@ const runtime = new BotyRuntime({
   baseUrl: 'https://router.huggingface.co/v1',
   apiKey: process.env.HF_API_KEY!,
   model: 'Qwen/Qwen4-35B-A3B',
-  providerSuffix: '?provider=primeintellect', // Same route as hf-prices.ts
+  providerSuffix: ':primeintellect', // Same route as hf-prices.ts
 });
 ```
 
@@ -75,7 +75,7 @@ const config = getModelConfig('builder');
 //   runtime: 'boty',
 //   baseUrl: 'https://router.huggingface.co/v1',
 //   apiKeyEnvVar: 'HF_API_KEY',
-//   providerSuffix: '?provider=primeintellect'
+//   providerSuffix: ':primeintellect'
 // }
 ```
 
@@ -191,10 +191,10 @@ HuggingFace router calls pin one provider per model, the same provider `hf-price
 
 ```typescript
 // Config specifies provider suffix
-providerSuffix: '?provider=primeintellect'
+providerSuffix: ':primeintellect'
 
 // Runtime appends to model name when making API call
-const modelWithProvider = 'Qwen/Qwen4-35B-A3B?provider=primeintellect';
+const modelWithProvider = 'Qwen/Qwen4-35B-A3B:primeintellect';
 ```
 
 Verify pinning from HF docs: https://huggingface.co/docs/api-inference/supported-models
