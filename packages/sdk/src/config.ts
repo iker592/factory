@@ -26,8 +26,9 @@ export interface ModelConfig {
   apiKeyEnvVar: string;
 
   /**
-   * HF router provider for this model, as "?provider=<name>".
+   * HF router provider for this model, as ":<name>" (colon syntax).
    * The name is the provider pinned for that model in hf-prices.ts.
+   * Example: model "Qwen/Qwen4-35B-A3B" + suffix ":primeintellect".
    */
   providerSuffix?: string;
 
@@ -65,28 +66,28 @@ export const DEFAULT_ROLE_CONFIG: RoleConfig = {
     runtime: 'boty',
     baseUrl: 'https://router.huggingface.co/v1',
     apiKeyEnvVar: 'HF_API_KEY',
-    providerSuffix: '?provider=primeintellect',
+    providerSuffix: ':primeintellect',
   },
   verifier: {
     model: 'Qwen/Qwen4-35B-A3B',
     runtime: 'boty',
     baseUrl: 'https://router.huggingface.co/v1',
     apiKeyEnvVar: 'HF_API_KEY',
-    providerSuffix: '?provider=primeintellect',
+    providerSuffix: ':primeintellect',
   },
   reviewer: {
     model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
     runtime: 'boty',
     baseUrl: 'https://router.huggingface.co/v1',
     apiKeyEnvVar: 'HF_API_KEY',
-    providerSuffix: '?provider=cohere',
+    providerSuffix: ':cohere',
   },
   fallback_coordinator: {
     model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
     runtime: 'boty',
     baseUrl: 'https://router.huggingface.co/v1',
     apiKeyEnvVar: 'HF_API_KEY',
-    providerSuffix: '?provider=cohere',
+    providerSuffix: ':cohere',
   },
 };
 

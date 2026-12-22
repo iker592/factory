@@ -143,7 +143,7 @@ describe('BotyRuntime', () => {
       baseUrl,
       apiKey: 'test-key',
       model: 'Qwen/Qwen4-35B-A3B',
-      providerSuffix: '?provider=primeintellect',
+      providerSuffix: ':primeintellect',
     });
 
     expect(runtime.getModel()).toBe('Qwen/Qwen4-35B-A3B');

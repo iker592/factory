@@ -30,7 +30,7 @@ describe('Configuration', () => {
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
       expect(config.apiKeyEnvVar).toBe('HF_API_KEY');
-      expect(config.providerSuffix).toBe('?provider=primeintellect');
+      expect(config.providerSuffix).toBe(':primeintellect');
     });
 
     it('should have correct verifier config', () => {
@@ -39,6 +39,7 @@ describe('Configuration', () => {
       expect(config.model).toBe('Qwen/Qwen4-35B-A3B');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
+      expect(config.providerSuffix).toBe(':primeintellect');
     });
 
     it('should have correct reviewer config', () => {
@@ -47,7 +48,7 @@ describe('Configuration', () => {
       expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
-      expect(config.providerSuffix).toBe('?provider=cohere');
+      expect(config.providerSuffix).toBe(':cohere');
     });
 
     it('should have correct fallback coordinator config', () => {
@@ -117,10 +118,10 @@ describe('Configuration', () => {
       for (const role of Object.keys(DEFAULT_ROLE_CONFIG) as SwarmRole[]) {
         const config = DEFAULT_ROLE_CONFIG[role];
         if (config.runtime !== 'boty') continue;
-        const match = /^\?provider=([a-z0-9-]+)$/.exec(config.providerSuffix ?? '');
+        const match = /^:([a-z0-9-]+)$/.exec(config.providerSuffix ?? '');
         const provider = match?.[1];
         if (provider === undefined) {
-          throw new Error(`${role} has no HF provider`);
+          throw new Error(`${role} has no HF provider colon suffix`);
         }
         priced.push([role, provider, HF_PRICES.models[config.model]?.provider ?? '']);
       }

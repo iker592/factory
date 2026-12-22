@@ -6,9 +6,27 @@
 
 import type { BoardEvent, EventSink, StreamChunk, TranscriptStore } from './storage.js';
 
+export type RunStatus = 'queued' | 'running' | 'passed' | 'failed' | 'killed';
+
+export interface RunSummaryDoc {
+  title: string;
+  repo: string;
+  status: RunStatus;
+  createdAt: string;
+  finishedAt?: string;
+  ticketId?: string;
+}
+
+/**
+ * Writes the run summary document at runs/{runId}.
+ */
+export interface RunStore {
+  upsertRun(runId: string, data: RunSummaryDoc): Promise<void>;
+}
+
 // Type-only imports to avoid requiring these at runtime
 interface FirestoreDoc {
-  set(data: unknown): Promise<void>;
+  set(data: unknown, options?: { merge?: boolean }): Promise<void>;
   get(): Promise<{ exists: boolean; data: () => unknown }>;
 }
 
@@ -55,6 +73,14 @@ export class FirestoreEventSink implements EventSink {
       .orderBy('seq')
       .get();
     return snapshot.docs.map(doc => doc.data() as BoardEvent);
+  }
+}
+
+export class FirestoreRunStore implements RunStore {
+  constructor(private readonly db: Firestore) {}
+
+  async upsertRun(runId: string, data: RunSummaryDoc): Promise<void> {
+    await this.db.collection('runs').doc(runId).set(data, { merge: true });
   }
 }
 
@@ -122,6 +148,25 @@ export async function createFirestoreEventSink(): Promise<EventSink> {
   const { Firestore } = await import('@google-cloud/firestore');
   const db = new Firestore();
   return new FirestoreEventSink(db as unknown as Firestore);
+}
+
+export async function createFirestoreRunStore(): Promise<RunStore> {
+  const { Firestore } = await import('@google-cloud/firestore');
+  const db = new Firestore();
+  return new FirestoreRunStore(db as unknown as Firestore);
+}
+
+/** Shared Firestore client for run summary + board events. */
+export async function createFirestoreRunPersistence(): Promise<{
+  eventSink: EventSink;
+  runStore: RunStore;
+}> {
+  const { Firestore } = await import('@google-cloud/firestore');
+  const db = new Firestore() as unknown as Firestore;
+  return {
+    eventSink: new FirestoreEventSink(db),
+    runStore: new FirestoreRunStore(db),
+  };
 }
 
 export async function createCloudStorageTranscriptStore(): Promise<TranscriptStore> {
