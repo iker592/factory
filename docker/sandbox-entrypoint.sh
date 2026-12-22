@@ -38,12 +38,14 @@ EOF
 fi
 
 # Clone repo at the ref. The URL is used unchanged.
-REPO_DIR="/workspace/repo"
+# SANDBOX_ROOT defaults to the Cloud Run workspace. Tests set it to a temp dir.
+ROOT="${SANDBOX_ROOT:-/workspace}"
+REPO_DIR="${ROOT}/repo"
 git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" "${REPO_DIR}"
 cd "${REPO_DIR}"
 
 # Create git worktree for this node
-WORKTREE_DIR="/workspace/worktree-${NODE_ID}"
+WORKTREE_DIR="${ROOT}/worktree-${NODE_ID}"
 git worktree add "${WORKTREE_DIR}" "${REPO_REF}"
 cd "${WORKTREE_DIR}"
 

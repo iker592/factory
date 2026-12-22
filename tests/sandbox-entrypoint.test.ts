@@ -46,6 +46,7 @@ exit 0
         GITHUB_TOKEN: token,
         GIT_CONFIG_GLOBAL: gitconfig,
         GIT_CONFIG_SYSTEM: '/dev/null',
+        SANDBOX_ROOT: dir,
       },
     });
 
