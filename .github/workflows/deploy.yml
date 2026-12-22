@@ -122,7 +122,7 @@ jobs:
             --max-instances=10 \
             --ingress=all \
             --no-allow-unauthenticated \
-            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts
+            --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts,BOTY_GATEWAY_URL=https://boty-gateway-359465530233.us-east1.run.app
 
       - name: Deploy boty-gateway service
         run: |
