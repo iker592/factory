@@ -1,0 +1,86 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "boty-bench"
+version = "0.1.0"
+description = "BOTY-2 head-to-head benchmark harness comparing boty-kernel against a Python ReAct baseline"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "iker592" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "mypy>=1.0",
+    "ruff>=0.1.0",
+]
+
+[project.scripts]
+boty-bench = "boty_bench.cli:main"
+boty-baseline = "boty_bench.baseline:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/boty_bench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_no_return = true
+warn_unreachable = true
+strict_equality = true
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "N",
+    "UP",
+    "ANN",
+    "B",
+    "A",
+    "C4",
+    "DTZ",
+    "T10",
+    "ISC",
+    "RET",
+    "SIM",
+    "ARG",
+    "PTH",
+    "PL",
+    "RUF",
+]
+ignore = [
+    "PLR0913",
+    "PLR0912",
+    "PLR0915",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["ANN", "PLR2004", "ARG"]
