@@ -1,0 +1,28 @@
+[package]
+name = "boty-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Minimalist ReAct agent kernel with single bash tool, model-managed transcript pruning, and SSE/WS session server"
+
+[dependencies]
+async-stream = "0.3"
+axum = { version = "0.7", features = ["ws", "tokio"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+libc = "0.2"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.41", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.13"
+tokio-tungstenite = "0.24"
