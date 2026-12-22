@@ -69,7 +69,7 @@ jobs:
             --memory=4Gi \
             --max-retries=0 \
             --task-timeout=1h \
-            --set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest \
+            --set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest,GITHUB_TOKEN=GITHUB_TOKEN:latest \
             --set-env-vars=GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }},GCP_REGION=${{ env.GCP_REGION }},GCS_BUCKET=iker-factory-transcripts
 
       - name: Deploy intake job

@@ -11,7 +11,7 @@ Region is `us-east1`. Hugging Face still hosts the models. This page matches the
 | Firestore | database `(default)`, Native mode |
 | Transcript bucket | `gs://iker-factory-transcripts` |
 | Artifact Registry | Docker repository `factory` in `us-east1` |
-| Secrets | `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `NOTION_TOKEN` |
+| Secrets | `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `NOTION_TOKEN`, `GITHUB_TOKEN` |
 | Service accounts | `factory-ui`, `factory-runner`, `factory-sandbox`, `factory-scheduler`, `factory-deployer` (all `@iker-factory.iam.gserviceaccount.com`) |
 | Workload Identity | `projects/359465530233/locations/global/workloadIdentityPools/github/providers/github-oidc` |
 
@@ -27,14 +27,14 @@ Images are `us-east1-docker.pkg.dev/iker-factory/factory/<name>:<git-sha>` for `
 | --- | --- | --- | --- |
 | Cloud Run Job `factory-intake` | `factory-runner` | `NOTION_TOKEN` | `/intake-entrypoint.sh` → `node packages/cli/dist/intake.js` |
 | Cloud Run Job `factory-run-ticket` | `factory-runner` | `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `NOTION_TOKEN` | `/run-ticket-entrypoint.sh` → `node packages/cli/dist/run-ticket.js <ticketId>` |
-| Cloud Run Job `factory-sandbox` | `factory-sandbox` | `HF_TOKEN` | `/entrypoint.sh` |
+| Cloud Run Job `factory-sandbox` | `factory-sandbox` | `HF_TOKEN`, `GITHUB_TOKEN` | `/entrypoint.sh` |
 | Cloud Run service `factory-ui` | `factory-ui` | none | `node apps/ui/server.js` |
 
 `HF_TOKEN` is also mounted as `HF_API_KEY` and `FACTORY_API_KEY`, which is what the harness reads. The secret value stays in Secret Manager.
 
 Shared env: `GCP_PROJECT_ID=iker-factory`, `GCP_REGION=us-east1`, `GCS_BUCKET=iker-factory-transcripts`. Run-ticket also sets `HF_MONTHLY_CAP_USD=50`.
 
-`GITHUB_TOKEN` is not in Secret Manager yet. The sandbox entrypoint reads that env var. See [Sandbox git credential](#sandbox-git-credential).
+`GITHUB_TOKEN` is mounted on `factory-sandbox` as the env var `GITHUB_TOKEN`. See [Sandbox git credential](#sandbox-git-credential).
 
 ## Firestore documents
 
@@ -55,7 +55,7 @@ These three are not done yet. Do the role grants before the first deploy, or the
 
 - `factory-ui`: `roles/datastore.user`; `roles/storage.objectViewer` on `gs://iker-factory-transcripts`
 - `factory-runner`: `roles/datastore.user`; `roles/storage.objectAdmin` on the bucket; `roles/run.developer` on `factory-sandbox` and `factory-run-ticket`; `roles/secretmanager.secretAccessor` on `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and `NOTION_TOKEN`
-- `factory-sandbox`: `roles/storage.objectCreator` on the bucket; `roles/secretmanager.secretAccessor` on `HF_TOKEN` only
+- `factory-sandbox`: `roles/storage.objectCreator` on the bucket; `roles/secretmanager.secretAccessor` on `HF_TOKEN` and `GITHUB_TOKEN`
 - `factory-scheduler`: `roles/run.invoker` on the `factory-intake` job (after that job exists)
 - `factory-deployer`: `roles/artifactregistry.writer` on repo `factory`; `roles/run.admin`; `roles/iam.serviceAccountUser` on `factory-ui`, `factory-runner`, and `factory-sandbox`
 
@@ -102,17 +102,9 @@ The claim and job start are still a stub in `packages/cli/src/intake.ts`. The sp
 
 ## Sandbox git credential
 
-Forge still creates this secret. The sandbox entrypoint reads the env var `GITHUB_TOKEN` and passes it to git through an ephemeral `GIT_ASKPASS` helper. The token is not written into the remote URL, into git config, or into the entrypoint's output.
+Secret Manager secret `GITHUB_TOKEN` version 1 exists. `factory-sandbox` has `roles/secretmanager.secretAccessor` on it, and the job mounts `GITHUB_TOKEN=GITHUB_TOKEN:latest`. `.github/workflows/deploy.yml` sets the same mount, so a deploy from `main` keeps it.
 
-Secret Manager name: `GITHUB_TOKEN`. Mount it on the `factory-sandbox` job as the env var `GITHUB_TOKEN`. The value is a fine-grained read-only personal access token with Contents: Read on the repository in `REPO_URL`.
-
-After the secret exists, grant `factory-sandbox` `roles/secretmanager.secretAccessor` on `GITHUB_TOKEN` and add it to the sandbox deploy:
-
-```bash
---set-secrets=HF_TOKEN=HF_TOKEN:latest,HF_API_KEY=HF_TOKEN:latest,FACTORY_API_KEY=HF_TOKEN:latest,GITHUB_TOKEN=GITHUB_TOKEN:latest
-```
-
-The deploy workflow does not mount `GITHUB_TOKEN` yet, because the secret is not there and the deploy would fail.
+The value is a fine-grained read-only personal access token with Contents: Read on the repository in `REPO_URL`. The sandbox entrypoint reads the env var `GITHUB_TOKEN` and passes it to git through an ephemeral `GIT_ASKPASS` helper. The token is not written into the remote URL, into git config, or into the entrypoint's output.
 
 ## Smoke checks after the remaining steps
 
