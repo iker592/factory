@@ -17,10 +17,15 @@ import { RuntimeFactory } from './runtime-factory.js';
 import {
   GkeBotyRunner,
   GkeBotyRuntime,
+  sanitizeK8sName,
   type GkeBotyRunnerConfig,
 } from './gke-boty-runner.js';
+import type { NotionTicket } from './notion-client.js';
 import type { EventSink, TranscriptStore } from './storage.js';
 import type { RunStore, RunSummaryDoc } from './storage-gcp.js';
+
+export const DEFAULT_TICKET_REPO = 'iker592/factory';
+const GITHUB_OWNER_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export type BotyExecutionMode = 'local' | 'gke';
 
@@ -34,10 +39,36 @@ export function readBotyExecutionMode(
   return env['BOTY_EXECUTION_MODE']?.trim().toLowerCase() === 'gke' ? 'gke' : 'local';
 }
 
+/**
+ * Normalize a Notion ticket repo string to `owner/name`.
+ * Falls back to `iker592/factory` when unset or malformed.
+ */
+export function resolveTicketRepo(
+  rawRepo?: string,
+  fallback: string = DEFAULT_TICKET_REPO,
+): string {
+  const trimmed = rawRepo?.trim();
+  if (!trimmed) return fallback;
+  const withoutUrl = trimmed
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '');
+  return GITHUB_OWNER_REPO_RE.test(withoutUrl) ? withoutUrl : fallback;
+}
+
+/** Deterministic shared git branch name for a ticket's GKE pods. */
+export function ticketBranchName(ticketId: string): string {
+  return `boty/ticket-${sanitizeK8sName(ticketId, 32)}`;
+}
+
 export interface CreateTicketRoleRuntimesOptions {
   executionMode?: BotyExecutionMode;
   gkeConfig?: GkeBotyRunnerConfig;
   gkeRunner?: GkeBotyRunner;
+  repo?: string;
+  branch?: string;
+  baseBranch?: string;
+  githubSecretName?: string;
 }
 
 /**
@@ -64,7 +95,16 @@ export function createTicketRoleRuntimes(
             ticketId,
             role,
             model: modelCfg.model,
+            ...(modelCfg.providerSuffix !== undefined
+              ? { providerSuffix: modelCfg.providerSuffix }
+              : {}),
             baseUrl: modelCfg.baseUrl,
+            ...(options.repo !== undefined ? { repo: options.repo } : {}),
+            ...(options.branch !== undefined ? { branch: options.branch } : {}),
+            ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+            ...(options.githubSecretName !== undefined
+              ? { githubSecretName: options.githubSecretName }
+              : {}),
           }),
         ];
       }),
@@ -89,6 +129,14 @@ export interface TicketDagDeps {
   roleRuntimes: Map<string, Runtime>;
   repoPath: string;
   boardPath: string;
+  /** Optional ticket title recorded in runs/{runId} and PR metadata. */
+  title?: string;
+  /** Optional GitHub owner/repo for GKE workspace + PR creation. */
+  repo?: string;
+  /** Optional shared git branch for GKE workspace + PR creation. */
+  branch?: string;
+  /** Optional base branch for GKE workspace + PR creation (default 'main'). */
+  baseBranch?: string;
   /** When set, board events are dual-written (Firestore in production). */
   eventSink?: EventSink;
   /** When set, node results are uploaded (GCS in production). */
@@ -98,7 +146,7 @@ export interface TicketDagDeps {
 }
 
 export type TicketRunResult =
-  | { started: true; ticketId: string; success: true }
+  | { started: true; ticketId: string; success: true; prUrl?: string }
   | {
       started: true;
       ticketId: string;
@@ -147,10 +195,10 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     };
   }
 
-  const repo = resolveRunRepo(deps.repoPath);
+  const repo = deps.repo ?? resolveRunRepo(deps.repoPath);
   if (deps.runStore) {
     const summary: RunSummaryDoc = {
-      title: ticketId,
+      title: deps.title ?? ticketId,
       repo,
       status: 'running',
       createdAt: new Date().toISOString(),
@@ -259,6 +307,187 @@ export function defaultTicketDag(ticketId: string): DagSpec {
     ],
     maxParallelism: 1,
     totalBudgetCap: 3,
+  };
+}
+
+export type TicketDagSource = Pick<NotionTicket, 'id' | 'title' | 'description'> & {
+  repo?: string;
+};
+
+/**
+ * Build a real ticket execution DAG from a Notion ticket.
+ * Keeps prompts concise so small tickets stay fast and well under $1 spend.
+ */
+export function buildTicketDagFromTicket(ticket: TicketDagSource): DagSpec {
+  const title = ticket.title.trim() || ticket.id;
+  const description = ticket.description.trim() || '(no additional description provided)';
+  const repo = resolveTicketRepo(ticket.repo);
+
+  const builderTask = [
+    `Ticket ${ticket.id}: ${title}`,
+    `Repository: ${repo}`,
+    '',
+    'Description:',
+    description,
+    '',
+    'Instructions:',
+    '- Implement the requested change cleanly in /workspace.',
+    '- Write and run unit tests covering the change.',
+    '- Commit your changes cleanly to the current git branch before finishing.',
+  ].join('\n');
+
+  const verifierTask = [
+    `Verify Ticket ${ticket.id}: ${title}`,
+    `Repository: ${repo}`,
+    '',
+    'Description:',
+    description,
+    '',
+    'Instructions:',
+    '- Inspect the git diff on the current branch in /workspace.',
+    '- Run the relevant unit tests and typecheck to confirm everything passes.',
+    '- Verify the implementation meets the ticket acceptance criteria. Fix any minor test or type issues if needed and commit.',
+  ].join('\n');
+
+  const reviewerTask = [
+    `Lightweight review for Ticket ${ticket.id}: ${title}`,
+    '',
+    'Instructions:',
+    '- Run `git diff origin/main...HEAD --stat` and briefly review the changes in /workspace.',
+    '- Summarize what changed and what was verified in 3-5 concise bullet points for the PR description.',
+    '- Keep this review fast and concise; do not make unnecessary edits.',
+  ].join('\n');
+
+  return {
+    nodes: [
+      {
+        id: 'builder',
+        role: 'builder',
+        task: builderTask,
+        fileScope: ['.'],
+        inputs: [],
+        budget: { maxAttempts: 1, timeoutMs: 600_000 },
+      },
+      {
+        id: 'verifier',
+        role: 'verifier',
+        task: verifierTask,
+        fileScope: ['.'],
+        inputs: ['builder'],
+        budget: { maxAttempts: 1, timeoutMs: 600_000 },
+      },
+      {
+        id: 'reviewer',
+        role: 'reviewer',
+        task: reviewerTask,
+        fileScope: ['.'],
+        inputs: ['verifier'],
+        budget: { maxAttempts: 1, timeoutMs: 300_000 },
+      },
+    ],
+    edges: [
+      { from: 'builder', to: 'verifier' },
+      { from: 'verifier', to: 'reviewer' },
+    ],
+    maxParallelism: 1,
+    totalBudgetCap: 3,
+  };
+}
+
+export interface EnsureGitHubPrInput {
+  repo: string;
+  branch: string;
+  baseBranch?: string;
+  title: string;
+  body: string;
+  token: string;
+  fetchFn?: typeof fetch;
+}
+
+export interface EnsureGitHubPrResult {
+  created: boolean;
+  reused: boolean;
+  skippedReason?: 'branch_not_found' | 'no_commits_ahead';
+  prUrl?: string;
+  prNumber?: number;
+}
+
+function encodeGitHubRef(ref: string): string {
+  return ref.split('/').map(encodeURIComponent).join('/');
+}
+
+/**
+ * Create a GitHub PR for `branch` against `baseBranch` when the branch exists
+ * on GitHub with commits ahead, or reuse an existing open PR for that branch.
+ */
+export async function ensureGitHubPullRequest(
+  input: EnsureGitHubPrInput,
+): Promise<EnsureGitHubPrResult> {
+  const fetchFn = input.fetchFn ?? globalThis.fetch;
+  const baseBranch = input.baseBranch?.trim() || 'main';
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${input.token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'iker-factory-boty',
+  };
+
+  const compareUrl =
+    `https://api.github.com/repos/${input.repo}/compare/` +
+    `${encodeGitHubRef(baseBranch)}...${encodeGitHubRef(input.branch)}`;
+  const compareResp = await fetchFn(compareUrl, { method: 'GET', headers });
+  if (compareResp.status === 404) {
+    return { created: false, reused: false, skippedReason: 'branch_not_found' };
+  }
+  if (!compareResp.ok) {
+    const errText = await compareResp.text();
+    throw new Error(`GitHub compare API failed (${compareResp.status}): ${errText}`);
+  }
+  const compareData = (await compareResp.json()) as { ahead_by?: number };
+  if ((compareData.ahead_by ?? 0) <= 0) {
+    return { created: false, reused: false, skippedReason: 'no_commits_ahead' };
+  }
+
+  const owner = input.repo.split('/')[0] ?? '';
+  const listUrl =
+    `https://api.github.com/repos/${input.repo}/pulls?state=open` +
+    `&head=${encodeURIComponent(`${owner}:${input.branch}`)}` +
+    `&base=${encodeURIComponent(baseBranch)}`;
+  const listResp = await fetchFn(listUrl, { method: 'GET', headers });
+  if (listResp.ok) {
+    const existing = (await listResp.json()) as Array<{ html_url?: string; number?: number }>;
+    const first = existing[0];
+    if (first?.html_url) {
+      return {
+        created: false,
+        reused: true,
+        prUrl: first.html_url,
+        ...(first.number !== undefined ? { prNumber: first.number } : {}),
+      };
+    }
+  }
+
+  const createUrl = `https://api.github.com/repos/${input.repo}/pulls`;
+  const createResp = await fetchFn(createUrl, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: input.title,
+      head: input.branch,
+      base: baseBranch,
+      body: input.body,
+    }),
+  });
+  if (!createResp.ok) {
+    const errText = await createResp.text();
+    throw new Error(`GitHub create PR failed (${createResp.status}): ${errText}`);
+  }
+  const createdPr = (await createResp.json()) as { html_url?: string; number?: number };
+  return {
+    created: true,
+    reused: false,
+    ...(createdPr.html_url !== undefined ? { prUrl: createdPr.html_url } : {}),
+    ...(createdPr.number !== undefined ? { prNumber: createdPr.number } : {}),
   };
 }
 

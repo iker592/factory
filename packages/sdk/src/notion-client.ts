@@ -51,17 +51,21 @@ export class RealNotionClient implements NotionClient {
 
   constructor(token?: string, databaseId?: string) {
     this.token = token ?? process.env['NOTION_TOKEN'] ?? '';
-    this.databaseId = databaseId ?? process.env['NOTION_TICKETS_DATABASE_ID'] ?? '';
+    this.databaseId =
+      databaseId ??
+      process.env['NOTION_TICKETS_DATABASE_ID'] ??
+      process.env['NOTION_TICKETS_DB_ID'] ??
+      '';
 
     if (!this.token) {
       throw new Error('NOTION_TOKEN environment variable is required');
     }
-    if (!this.databaseId) {
-      throw new Error('NOTION_TICKETS_DATABASE_ID environment variable is required');
-    }
   }
 
   async queryNewTickets(): Promise<NotionTicket[]> {
+    if (!this.databaseId) {
+      throw new Error('NOTION_TICKETS_DATABASE_ID environment variable is required');
+    }
     const url = `https://api.notion.com/v1/databases/${this.databaseId}/query`;
     
     const response: Response = await fetch(url, {
@@ -154,12 +158,14 @@ export class RealNotionClient implements NotionClient {
 
   private parseTicket(page: { id: string; properties: Record<string, { title?: Array<{ plain_text: string }>; rich_text?: Array<{ plain_text: string }>; select?: { name: string }; status?: { name: string }; url?: string; created_time?: string }> }): NotionTicket {
     const props = page.properties;
-    
+    const joinText = (items?: Array<{ plain_text: string }>): string =>
+      items?.map(item => item.plain_text).join('') ?? '';
+
     const ticket: NotionTicket = {
       id: page.id,
-      title: props['Title']?.title?.[0]?.plain_text ?? '',
-      repo: props['Repo']?.rich_text?.[0]?.plain_text ?? '',
-      description: props['Description']?.rich_text?.[0]?.plain_text ?? '',
+      title: joinText(props['Title']?.title),
+      repo: joinText(props['Repo']?.rich_text),
+      description: joinText(props['Description']?.rich_text),
       type: (props['Type']?.select?.name as NotionTicket['type']) ?? 'feature',
       priority: (props['Priority']?.select?.name as NotionTicket['priority']) ?? 'P2',
       status: (props['Status']?.status?.name as NotionTicket['status']) ?? 'New',
@@ -172,8 +178,8 @@ export class RealNotionClient implements NotionClient {
       ticket.pr = prUrl;
     }
 
-    const runIdText = props['Run ID']?.rich_text?.[0]?.plain_text;
-    if (runIdText !== undefined) {
+    const runIdText = joinText(props['Run ID']?.rich_text);
+    if (runIdText.length > 0) {
       ticket.runId = runIdText;
     }
 

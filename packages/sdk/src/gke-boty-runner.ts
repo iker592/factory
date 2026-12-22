@@ -73,6 +73,10 @@ export interface GkeBotyJobRequest {
   maxTurns?: number;
   maxCostUsd?: number;
   timeoutMs?: number;
+  repo?: string;
+  branch?: string;
+  baseBranch?: string;
+  githubSecretName?: string;
   env?: Record<string, string>;
 }
 
@@ -297,6 +301,12 @@ export function buildBotyJobManifest(
     'factory.boty/role': sanitizeK8sName(req.role, 63),
   };
 
+  const trimmedRepo = req.repo?.trim() ?? '';
+  const trimmedBranch = req.branch?.trim() ?? '';
+  const hasGitWorkspace = trimmedRepo.length > 0 && trimmedBranch.length > 0;
+  const baseBranch = req.baseBranch?.trim() || 'main';
+  const githubSecretName = req.githubSecretName ?? config.hfSecretName;
+
   const envVars: K8sEnvVar[] = [
     { name: 'BOTY_TASK', value: req.task },
     { name: 'BOTY_CONFIG', value: JSON.stringify(runConfig) },
@@ -314,11 +324,71 @@ export function buildBotyJobManifest(
     },
   ];
 
+  if (hasGitWorkspace) {
+    envVars.push(
+      { name: 'BOTY_REPO', value: trimmedRepo },
+      { name: 'BOTY_BRANCH', value: trimmedBranch },
+      { name: 'BOTY_BASE_BRANCH', value: baseBranch },
+      {
+        name: 'GITHUB_TOKEN',
+        valueFrom: {
+          secretKeyRef: {
+            name: githubSecretName,
+            key: 'GITHUB_TOKEN',
+            optional: true,
+          },
+        },
+      },
+    );
+  }
+
   if (req.env) {
     for (const [name, value] of Object.entries(req.env)) {
       envVars.push({ name, value });
     }
   }
+
+  const containerScript = hasGitWorkspace
+    ? [
+        'set -euo pipefail',
+        'printf "%s" "$BOTY_TASK" > /sessions/task.md',
+        'ASKPASS_SCRIPT=""',
+        'cleanup() { [ -n "$ASKPASS_SCRIPT" ] && rm -f "$ASKPASS_SCRIPT" || true; }',
+        'trap cleanup EXIT',
+        'if [ -n "${GITHUB_TOKEN:-}" ]; then',
+        '  ASKPASS_SCRIPT="$(mktemp /tmp/git-askpass.XXXXXX)"',
+        '  chmod 700 "$ASKPASS_SCRIPT"',
+        "  cat <<'EOF' > \"$ASKPASS_SCRIPT\"",
+        '#!/bin/sh',
+        'case "$1" in',
+        '  *Username*) printf \'%s\\n\' "x-access-token" ;;',
+        '  *) printf \'%s\\n\' "$GITHUB_TOKEN" ;;',
+        'esac',
+        'EOF',
+        '  export GIT_ASKPASS="$ASKPASS_SCRIPT"',
+        '  export GIT_TERMINAL_PROMPT=0',
+        'fi',
+        'git config --global user.name "boty[bot]"',
+        'git config --global user.email "boty@iker.factory"',
+        'git config --global --add safe.directory /workspace',
+        'git clone "https://github.com/${BOTY_REPO}.git" /workspace',
+        'cd /workspace',
+        'git fetch origin',
+        'if git ls-remote --exit-code --heads origin "$BOTY_BRANCH" >/dev/null 2>&1; then',
+        '  git checkout -B "$BOTY_BRANCH" "origin/${BOTY_BRANCH}"',
+        'else',
+        '  git checkout -b "$BOTY_BRANCH" "origin/${BOTY_BASE_BRANCH}"',
+        'fi',
+        'boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md',
+        'if [ -n "$(git status --porcelain)" ]; then',
+        '  git add -A',
+        '  git commit -m "boty: ${BOTY_TICKET_ID} (${BOTY_ROLE})"',
+        'fi',
+        'if [ "$(git rev-list --count "origin/${BOTY_BASE_BRANCH}..HEAD")" -gt 0 ]; then',
+        '  git push -u origin "$BOTY_BRANCH"',
+        'fi',
+      ].join('\n')
+    : 'printf "%s" "$BOTY_TASK" > /sessions/task.md && exec boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md';
 
   const resources = {
     cpu: config.cpu,
@@ -362,9 +432,7 @@ export function buildBotyJobManifest(
               name: 'boty-kernel',
               image: config.image,
               command: ['/bin/bash', '-lc'],
-              args: [
-                'printf "%s" "$BOTY_TASK" > /sessions/task.md && exec boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md',
-              ],
+              args: [containerScript],
               env: envVars,
               securityContext: {
                 allowPrivilegeEscalation: false,
@@ -771,8 +839,13 @@ export interface GkeBotyRuntimeOptions {
   ticketId: string;
   role: string;
   model: string;
+  providerSuffix?: string;
   baseUrl?: string;
   timeoutMs?: number;
+  repo?: string;
+  branch?: string;
+  baseBranch?: string;
+  githubSecretName?: string;
 }
 
 /**
@@ -784,16 +857,28 @@ export class GkeBotyRuntime implements Runtime {
   private readonly ticketId: string;
   private readonly role: string;
   private readonly model: string;
+  private readonly providerSuffix: string;
   private readonly baseUrl?: string;
   private readonly timeoutMs?: number;
+  private readonly repo?: string;
+  private readonly branch?: string;
+  private readonly baseBranch?: string;
+  private readonly githubSecretName?: string;
 
   constructor(options: GkeBotyRuntimeOptions) {
     this.runner = options.runner;
     this.ticketId = options.ticketId;
     this.role = options.role;
     this.model = options.model;
+    this.providerSuffix = options.providerSuffix ?? '';
     if (options.baseUrl !== undefined) this.baseUrl = options.baseUrl;
     if (options.timeoutMs !== undefined) this.timeoutMs = options.timeoutMs;
+    if (options.repo !== undefined) this.repo = options.repo;
+    if (options.branch !== undefined) this.branch = options.branch;
+    if (options.baseBranch !== undefined) this.baseBranch = options.baseBranch;
+    if (options.githubSecretName !== undefined) {
+      this.githubSecretName = options.githubSecretName;
+    }
   }
 
   getName(): string {
@@ -806,13 +891,23 @@ export class GkeBotyRuntime implements Runtime {
 
   async complete(request: CompletionRequest): Promise<CompletionResponse> {
     const task = request.messages.map(m => m.content).join('\n\n');
+    const modelWithProvider =
+      this.providerSuffix && !this.model.endsWith(this.providerSuffix)
+        ? this.model + this.providerSuffix
+        : this.model;
     const result = await this.runner.runJob({
       ticketId: this.ticketId,
       role: this.role,
       task,
-      model: this.model,
+      model: modelWithProvider,
       ...(this.baseUrl !== undefined ? { baseUrl: this.baseUrl } : {}),
       ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
+      ...(this.repo !== undefined ? { repo: this.repo } : {}),
+      ...(this.branch !== undefined ? { branch: this.branch } : {}),
+      ...(this.baseBranch !== undefined ? { baseBranch: this.baseBranch } : {}),
+      ...(this.githubSecretName !== undefined
+        ? { githubSecretName: this.githubSecretName }
+        : {}),
     });
 
     if (result.status !== 'succeeded') {
