@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { DagExecutor } from '../packages/sdk/src/dag-executor.js';
 import type { DagSpec, DagNode } from '../packages/sdk/src/dag-types.js';
 import type { Runtime, CompletionRequest, CompletionResponse, StreamEvent } from '../packages/sdk/src/runtime.js';
+import type { BoardEvent, EventSink, TranscriptStore, StreamChunk } from '../packages/sdk/src/storage.js';
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -414,6 +415,134 @@ describe('DagExecutor', () => {
       
       expect(v2Execution?.status).toBe('skipped');
       expect(r1Execution?.status).toBe('skipped');
+    });
+  });
+
+  describe('timeout cleanup', () => {
+    it('clears the node timeout when the agent settles so Node does not hang', async () => {
+      const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+      const executionOrder: string[] = [];
+      const successes = new Map([['b1', true]]);
+      const model = new FakeDagRuntime('fake-runtime', successes, executionOrder);
+      const roleRuntimes = new Map([
+        ['builder', model],
+        ['verifier', model],
+        ['reviewer', model],
+      ]);
+      const node = createNode('b1', 'builder', ['src/a.ts']);
+      node.budget = { maxAttempts: 1, timeoutMs: 300_000 };
+
+      const executor = new DagExecutor({
+        repoPath: testDir,
+        boardPath,
+        roleRuntimes,
+      });
+
+      const result = await executor.execute({
+        nodes: [node],
+        edges: [],
+        maxParallelism: 1,
+        totalBudgetCap: 1,
+      });
+
+      expect(result.success).toBe(true);
+      expect(clearSpy).toHaveBeenCalled();
+      clearSpy.mockRestore();
+    });
+  });
+
+  describe('node_failed console logging', () => {
+    it('emits node_failed to console.error in addition to the board', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const executionOrder: string[] = [];
+      const successes = new Map([['b1', false]]);
+      const model = new FakeDagRuntime('fake-runtime', successes, executionOrder);
+      const roleRuntimes = new Map([
+        ['builder', model],
+        ['verifier', model],
+        ['reviewer', model],
+      ]);
+
+      const executor = new DagExecutor({
+        repoPath: testDir,
+        boardPath,
+        roleRuntimes,
+      });
+
+      const result = await executor.execute({
+        nodes: [createNode('b1', 'builder', ['src/a.ts'])],
+        edges: [],
+        maxParallelism: 1,
+        totalBudgetCap: 1,
+      });
+
+      expect(result.success).toBe(false);
+      expect(errSpy).toHaveBeenCalled();
+      const logged = errSpy.mock.calls.map(call => String(call[0])).join('\n');
+      expect(logged).toContain('node_failed');
+      expect(logged).toContain('b1');
+      errSpy.mockRestore();
+    });
+  });
+
+  describe('eventSink and transcriptStore', () => {
+    it('dual-writes board events to EventSink and node results to TranscriptStore', async () => {
+      const sinkEvents: BoardEvent[] = [];
+      const eventSink: EventSink = {
+        append(event): Promise<void> {
+          sinkEvents.push(event);
+          return Promise.resolve();
+        },
+        read(): Promise<BoardEvent[]> {
+          return Promise.resolve(sinkEvents);
+        },
+      };
+      const results = new Map<string, unknown>();
+      const transcriptStore: TranscriptStore = {
+        putChunk(_chunk: StreamChunk): Promise<void> {
+          return Promise.resolve();
+        },
+        getChunks(): Promise<StreamChunk[]> {
+          return Promise.resolve([]);
+        },
+        putResult(runId, nodeId, result): Promise<void> {
+          results.set(`${runId}/${nodeId}`, result);
+          return Promise.resolve();
+        },
+        getResult(runId, nodeId): Promise<unknown> {
+          return Promise.resolve(results.get(`${runId}/${nodeId}`) ?? null);
+        },
+      };
+
+      const executionOrder: string[] = [];
+      const successes = new Map([['b1', true]]);
+      const model = new FakeDagRuntime('fake-runtime', successes, executionOrder);
+      const roleRuntimes = new Map([
+        ['builder', model],
+        ['verifier', model],
+        ['reviewer', model],
+      ]);
+
+      const executor = new DagExecutor({
+        repoPath: testDir,
+        boardPath,
+        roleRuntimes,
+        runId: 'run-persist',
+        eventSink,
+        transcriptStore,
+      });
+
+      const result = await executor.execute({
+        nodes: [createNode('b1', 'builder', ['src/a.ts'])],
+        edges: [],
+        maxParallelism: 1,
+        totalBudgetCap: 1,
+      });
+
+      expect(result.success).toBe(true);
+      expect(sinkEvents.map(e => e.kind)).toEqual(['dag_start', 'node_start', 'node_complete', 'dag_complete']);
+      expect(sinkEvents.every(e => e.runId === 'run-persist')).toBe(true);
+      expect(results.get('run-persist/b1')).toMatchObject({ status: 'success' });
     });
   });
 

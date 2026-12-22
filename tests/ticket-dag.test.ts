@@ -9,7 +9,12 @@ import { HfSpendGuard } from '../packages/sdk/src/hf-spend.js';
 import { DocumentSpendLedger, MemorySpendDb } from '../packages/sdk/src/spend-ledger.js';
 import type { DagSpec } from '../packages/sdk/src/dag-types.js';
 import type { BoardEvent, EventSink } from '../packages/sdk/src/storage.js';
-import type { CompletionRequest, CompletionResponse, Runtime, StreamEvent } from '../packages/sdk/src/runtime.js';
+import type {
+  CompletionRequest,
+  CompletionResponse,
+  Runtime,
+  StreamEvent,
+} from '../packages/sdk/src/runtime.js';
 
 const QWEN = 'Qwen/Qwen4-35B-A3B';
 const MILLION_IN = { inputTokens: 1_000_000, outputTokens: 0, cachedInputTokens: 0 };
@@ -66,6 +71,70 @@ describe('ticket DAG execution', () => {
     expect(validation.errors).toEqual([]);
   });
 
+  it('propagates execution.success === false as success: false / dag_failed', async () => {
+    class FailingRuntime implements Runtime {
+      getName(): string {
+        return 'fake';
+      }
+      getModel(): string {
+        return QWEN;
+      }
+      complete(): Promise<CompletionResponse> {
+        return Promise.resolve({
+          content: 'failure',
+          usage: {
+            promptTokens: 10,
+            completionTokens: 5,
+            totalTokens: 15,
+          },
+        });
+      }
+      streamComplete(_request: CompletionRequest, _onEvent: (event: StreamEvent) => void): Promise<CompletionResponse> {
+        return this.complete();
+      }
+    }
+
+    const testDir = join(tmpdir(), `ticket-fail-${randomBytes(4).toString('hex')}`);
+    await fs.mkdir(testDir, { recursive: true });
+    const runtime = new FailingRuntime();
+    const node = (id: string, role: DagSpec['nodes'][number]['role']): DagSpec['nodes'][number] => ({
+      id,
+      role,
+      task: id,
+      fileScope: [`${id}.ts`],
+      inputs: [],
+      budget: { maxAttempts: 1, timeoutMs: 5000 },
+    });
+
+    try {
+      const result = await runTicketDag('ticket-fail', {
+        guard: new HfSpendGuard(new DocumentSpendLedger(new MemorySpendDb()), {
+          capUsd: 50,
+          now: (): Date => DECEMBER,
+        }),
+        nextCall: { model: QWEN, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0 },
+        dag: {
+          nodes: [node('b1', 'builder')],
+          edges: [],
+          maxParallelism: 1,
+          totalBudgetCap: 1,
+        },
+        roleRuntimes: new Map([['builder', runtime]]),
+        repoPath: testDir,
+        boardPath: join(testDir, 'board.jsonl'),
+      });
+
+      expect(result).toEqual({
+        started: true,
+        ticketId: 'ticket-fail',
+        success: false,
+        stoppedReason: 'dag_failed',
+      });
+    } finally {
+      await fs.rm(testDir, { recursive: true, force: true });
+    }
+  });
+
   it('goes from admission to run_done on a DagExecutor', async () => {
     const events = new MemoryEvents();
     const guard = new HfSpendGuard(new DocumentSpendLedger(new MemorySpendDb()), {
@@ -107,6 +176,7 @@ describe('ticket DAG execution', () => {
       expect(result).toEqual({
         started: true,
         ticketId: 'ticket-1',
+        success: false,
         stoppedReason: 'budget_exceeded',
       });
       expect(runtime.calls).toEqual([QWEN]);
