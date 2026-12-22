@@ -122,8 +122,29 @@ impl ServerState {
     }
 }
 
+pub fn resolve_bind_addr(
+    bind: Option<SocketAddr>,
+    port_env: Option<&str>,
+) -> Result<SocketAddr, String> {
+    if let Some(addr) = bind {
+        return Ok(addr);
+    }
+    if let Some(raw_port) = port_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let port = raw_port
+            .parse::<u16>()
+            .map_err(|e| format!("invalid PORT '{raw_port}': {e}"))?;
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    Ok(SocketAddr::from(([127, 0, 0, 1], 8080)))
+}
+
+async fn healthz() -> (StatusCode, &'static str) {
+    (StatusCode::OK, "ok")
+}
+
 pub fn build_router(state: ServerState) -> Router {
     Router::new()
+        .route("/healthz", get(healthz))
         .route("/api/sessions", post(create_session))
         .route("/api/sessions/:id/messages", post(submit_message))
         .route("/api/sessions/:id/cancel", post(cancel_session))

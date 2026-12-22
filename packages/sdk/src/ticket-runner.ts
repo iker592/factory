@@ -12,8 +12,69 @@ import { createFirestoreSpendLedger } from './spend-firestore.js';
 import { HF_PRICES } from './hf-prices.js';
 import { readHfMonthlyCapUsd } from './hf-spend.js';
 import type { Runtime } from './runtime.js';
+import { getModelConfig } from './config.js';
+import { RuntimeFactory } from './runtime-factory.js';
+import {
+  GkeBotyRunner,
+  GkeBotyRuntime,
+  type GkeBotyRunnerConfig,
+} from './gke-boty-runner.js';
 import type { EventSink, TranscriptStore } from './storage.js';
 import type { RunStore, RunSummaryDoc } from './storage-gcp.js';
+
+export type BotyExecutionMode = 'local' | 'gke';
+
+/**
+ * Resolve execution mode from BOTY_EXECUTION_MODE.
+ * Defaults to 'local' (in-process runtimes) so existing runs stay 100% backward-compatible.
+ */
+export function readBotyExecutionMode(
+  env: NodeJS.ProcessEnv = process.env,
+): BotyExecutionMode {
+  return env['BOTY_EXECUTION_MODE']?.trim().toLowerCase() === 'gke' ? 'gke' : 'local';
+}
+
+export interface CreateTicketRoleRuntimesOptions {
+  executionMode?: BotyExecutionMode;
+  gkeConfig?: GkeBotyRunnerConfig;
+  gkeRunner?: GkeBotyRunner;
+}
+
+/**
+ * Build role runtimes for a ticket DAG.
+ * - 'local' (default): in-process RuntimeFactory runtimes
+ * - 'gke': isolated GKE Autopilot `boty-kernel run` Job pods via GkeBotyRunner
+ */
+export function createTicketRoleRuntimes(
+  ticketId: string,
+  options: CreateTicketRoleRuntimesOptions = {},
+): Map<string, Runtime> {
+  const mode = options.executionMode ?? readBotyExecutionMode();
+  const roles = ['builder', 'verifier', 'reviewer'] as const;
+
+  if (mode === 'gke') {
+    const runner = options.gkeRunner ?? new GkeBotyRunner(options.gkeConfig);
+    return new Map<string, Runtime>(
+      roles.map(role => {
+        const modelCfg = getModelConfig(role);
+        return [
+          role,
+          new GkeBotyRuntime({
+            runner,
+            ticketId,
+            role,
+            model: modelCfg.model,
+            baseUrl: modelCfg.baseUrl,
+          }),
+        ];
+      }),
+    );
+  }
+
+  return new Map<string, Runtime>(
+    roles.map(role => [role, RuntimeFactory.createForRole(role)]),
+  );
+}
 
 export interface TicketRunDeps {
   guard: HfSpendGuard;
