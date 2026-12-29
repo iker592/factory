@@ -8,11 +8,12 @@
 
 import { randomBytes } from 'crypto';
 import * as https from 'https';
-import type {
-  CompletionRequest,
-  CompletionResponse,
-  Runtime,
-  StreamEvent,
+import {
+  RuntimeCallError,
+  type CompletionRequest,
+  type CompletionResponse,
+  type Runtime,
+  type StreamEvent,
 } from './runtime.js';
 
 export const DEFAULT_GKE_CLUSTER_NAME = 'boty-cluster';
@@ -23,6 +24,7 @@ export const DEFAULT_BOTY_KERNEL_IMAGE =
   'us-east1-docker.pkg.dev/iker-factory/factory/boty-kernel:latest';
 export const DEFAULT_TTL_SECONDS_AFTER_FINISHED = 600;
 export const DEFAULT_JOB_TIMEOUT_MS = 900_000;
+export const DEFAULT_LOG_READ_TIMEOUT_MS = 5_000;
 export const DEFAULT_POLL_INTERVAL_MS = 3_000;
 export const BOTY_NON_ROOT_UID = 10001;
 
@@ -38,6 +40,7 @@ export interface GkeBotyRunnerConfig {
   hfSecretName?: string;
   ttlSecondsAfterFinished?: number;
   defaultTimeoutMs?: number;
+  logReadTimeoutMs?: number;
   pollIntervalMs?: number;
   cpu?: string;
   memory?: string;
@@ -58,6 +61,7 @@ export interface ResolvedGkeBotyConfig {
   hfSecretName: string;
   ttlSecondsAfterFinished: number;
   defaultTimeoutMs: number;
+  logReadTimeoutMs: number;
   pollIntervalMs: number;
   cpu: string;
   memory: string;
@@ -95,6 +99,7 @@ export interface GkeBotyJobResult {
   output: string;
   logs: string;
   usage: GkeBotyJobUsage;
+  usageKnown: boolean;
   stopReason?: string;
   turns?: number;
   totalCostUsd?: number;
@@ -201,6 +206,7 @@ interface K8sPodListResponse {
 export interface ParsedBotyLogs {
   output: string;
   usage: GkeBotyJobUsage;
+  usageKnown: boolean;
   stopReason?: string;
   turns?: number;
   totalCostUsd?: number;
@@ -243,6 +249,7 @@ export function resolveGkeBotyConfig(
     hfSecretName: config.hfSecretName ?? env['GKE_HF_SECRET_NAME'] ?? 'boty-secrets',
     ttlSecondsAfterFinished: config.ttlSecondsAfterFinished ?? DEFAULT_TTL_SECONDS_AFTER_FINISHED,
     defaultTimeoutMs: config.defaultTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS,
+    logReadTimeoutMs: config.logReadTimeoutMs ?? DEFAULT_LOG_READ_TIMEOUT_MS,
     pollIntervalMs: config.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
     cpu: config.cpu ?? env['GKE_BOTY_CPU'] ?? '1',
     memory: config.memory ?? env['GKE_BOTY_MEMORY'] ?? '2Gi',
@@ -462,6 +469,7 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
   let promptTokens = 0;
   let completionTokens = 0;
   let cachedTokens = 0;
+  let usageKnown = false;
   let stopReason: string | undefined;
   let turns: number | undefined;
   let totalCostUsd: number | undefined;
@@ -481,10 +489,24 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
     if (type === 'token_delta' && typeof parsed['delta'] === 'string') {
       tokens.push(parsed['delta']);
     } else if (type === 'meter') {
-      if (typeof parsed['input_tokens'] === 'number') promptTokens = parsed['input_tokens'];
-      if (typeof parsed['output_tokens'] === 'number') completionTokens = parsed['output_tokens'];
-      if (typeof parsed['cached_tokens'] === 'number') cachedTokens = parsed['cached_tokens'];
-      if (typeof parsed['cost_usd'] === 'number') totalCostUsd = parsed['cost_usd'];
+      let sawTokens = false;
+      if (typeof parsed['input_tokens'] === 'number' && Number.isFinite(parsed['input_tokens'])) {
+        promptTokens = parsed['input_tokens'];
+        sawTokens = true;
+      }
+      if (typeof parsed['output_tokens'] === 'number' && Number.isFinite(parsed['output_tokens'])) {
+        completionTokens = parsed['output_tokens'];
+        sawTokens = true;
+      }
+      if (typeof parsed['cached_tokens'] === 'number' && Number.isFinite(parsed['cached_tokens'])) {
+        cachedTokens = parsed['cached_tokens'];
+      }
+      if (typeof parsed['cost_usd'] === 'number' && Number.isFinite(parsed['cost_usd'])) {
+        totalCostUsd = parsed['cost_usd'];
+      }
+      if (sawTokens) {
+        usageKnown = true;
+      }
     } else if (type === 'done') {
       if (typeof parsed['stop_reason'] === 'string') stopReason = parsed['stop_reason'];
       if (typeof parsed['turns'] === 'number') turns = parsed['turns'];
@@ -505,6 +527,7 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
   return {
     output,
     usage,
+    usageKnown,
     ...(stopReason !== undefined ? { stopReason } : {}),
     ...(turns !== undefined ? { turns } : {}),
     ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
@@ -752,6 +775,47 @@ export class GkeBotyRunner {
     return resp.text();
   }
 
+  private async readJobPodInfoAndLogs(
+    jobName: string,
+    timeoutMs?: number,
+  ): Promise<{
+    podInfo: { podName?: string; exitCode?: number; reason?: string; message?: string };
+    logs: string;
+  }> {
+    const read = async (): Promise<{
+      podInfo: { podName?: string; exitCode?: number; reason?: string; message?: string };
+      logs: string;
+    }> => {
+      const podInfo = await this.getJobPodInfo(jobName);
+      const logs = podInfo.podName ? await this.getPodLogs(podInfo.podName) : '';
+      return { podInfo, logs };
+    };
+
+    if (timeoutMs === undefined) {
+      try {
+        return await read();
+      } catch {
+        return { podInfo: {}, logs: '' };
+      }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Timed out reading logs for GKE Job '${jobName}' after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+        timer.unref();
+      });
+      return await Promise.race([read(), timeoutPromise]);
+    } catch {
+      return { podInfo: {}, logs: '' };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   /**
    * Launch an isolated headless `boty-kernel run` Job on GKE Autopilot, wait
    * for completion (or clean up on timeout), and return exit status + summary.
@@ -770,40 +834,64 @@ export class GkeBotyRunner {
     let finalState: 'succeeded' | 'failed' | 'timed_out' = 'timed_out';
     let failureReason: string | undefined;
 
-    while (Date.now() < deadline) {
-      const job = await this.getJob(jobName);
-      const classification = classifyJobStatus(job);
-      if (classification.state === 'succeeded') {
-        finalState = 'succeeded';
-        break;
+    try {
+      while (Date.now() < deadline) {
+        const job = await this.getJob(jobName);
+        const classification = classifyJobStatus(job);
+        if (classification.state === 'succeeded') {
+          finalState = 'succeeded';
+          break;
+        }
+        if (classification.state === 'failed') {
+          finalState = 'failed';
+          failureReason = classification.reason;
+          break;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise<void>(resolve => {
+          setTimeout(resolve, Math.min(this.config.pollIntervalMs, remaining));
+        });
       }
-      if (classification.state === 'failed') {
-        finalState = 'failed';
-        failureReason = classification.reason;
-        break;
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await new Promise<void>(resolve => {
-        setTimeout(resolve, Math.min(this.config.pollIntervalMs, remaining));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new RuntimeCallError(message, {
+        usageUnknown: true,
+        usageUnknownReason: 'k8s_poll_error',
+        cause: err,
       });
     }
 
     if (finalState === 'timed_out') {
-      await this.deleteJob(jobName).catch(() => undefined);
+      let logs = '';
+      let parsed: ParsedBotyLogs = {
+        output: '',
+        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        usageKnown: false,
+      };
+      try {
+        const fetched = await this.readJobPodInfoAndLogs(jobName, this.config.logReadTimeoutMs);
+        logs = fetched.logs;
+        parsed = parseBotyKernelLogs(logs);
+      } finally {
+        await this.deleteJob(jobName).catch(() => undefined);
+      }
       return {
         jobName,
         namespace: this.config.namespace,
         status: 'timed_out',
-        output: '',
-        logs: '',
-        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        output: parsed.output,
+        logs,
+        usage: parsed.usage,
+        usageKnown: parsed.usageKnown,
+        ...(parsed.stopReason !== undefined ? { stopReason: parsed.stopReason } : {}),
+        ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
+        ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
         error: `GKE Job '${jobName}' timed out after ${timeoutMs}ms and was cleaned up`,
       };
     }
 
-    const podInfo = await this.getJobPodInfo(jobName);
-    const logs = podInfo.podName ? await this.getPodLogs(podInfo.podName) : '';
+    const { podInfo, logs } = await this.readJobPodInfoAndLogs(jobName);
     const parsed = parseBotyKernelLogs(logs);
 
     const exitCode =
@@ -826,6 +914,7 @@ export class GkeBotyRunner {
       output: parsed.output,
       logs,
       usage: parsed.usage,
+      usageKnown: parsed.usageKnown,
       ...(parsed.stopReason !== undefined ? { stopReason: parsed.stopReason } : {}),
       ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
       ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
@@ -911,9 +1000,15 @@ export class GkeBotyRuntime implements Runtime {
     });
 
     if (result.status !== 'succeeded') {
-      throw new Error(
-        result.error ?? `GKE boty job '${result.jobName}' ended with status ${result.status}`,
-      );
+      const message =
+        result.error ?? `GKE boty job '${result.jobName}' ended with status ${result.status}`;
+      if (result.usageKnown) {
+        throw new RuntimeCallError(message, { usage: result.usage });
+      }
+      throw new RuntimeCallError(message, {
+        usageUnknown: true,
+        usageUnknownReason: `gke_job_${result.status}_without_meter`,
+      });
     }
 
     return {

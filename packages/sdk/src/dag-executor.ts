@@ -6,7 +6,7 @@ import type {
   NodeExecution,
   DagExecutionEvent,
 } from './dag-types.js';
-import type { Runtime } from './runtime.js';
+import { RuntimeCallError, type Runtime, type RuntimeUsage } from './runtime.js';
 import { HfSpendGuard, type SpendDecision } from './hf-spend.js';
 import type { TokenCounts } from './hf-prices.js';
 import type { BoardEvent, EventSink, TranscriptStore } from './storage.js';
@@ -301,32 +301,16 @@ export class DagExecutor {
           if (!usage) {
             throw new Error(`Model call ${callId} returned no usage`);
           }
-          control.seq += 1;
-          const finished = await spend.guard.finishCall({
-            callId,
-            runId: spend.runId,
-            seq: control.seq,
-            nodeId: node.id,
-            model: runtime.getModel(),
-            inputTokens: usage.promptTokens,
-            outputTokens: usage.completionTokens,
-            cachedInputTokens: usage.cachedTokens ?? 0,
-          });
           reserved = false;
-          await this.postEvent(events, control, {
-            timestamp: Date.now(),
-            type: 'model_call',
-            nodeId: node.id,
-            data: {
-              nodeId: node.id,
-              model: runtime.getModel(),
-              callId,
-              inputTokens: usage.promptTokens,
-              outputTokens: usage.completionTokens,
-              cachedInputTokens: usage.cachedTokens ?? 0,
-              usd: finished.costUsd,
-            },
-          });
+          await this.settleCallUsage(
+            spend,
+            callId,
+            node.id,
+            runtime.getModel(),
+            usage,
+            events,
+            control,
+          );
         }
 
         if (result.success) {
@@ -361,7 +345,31 @@ export class DagExecutor {
         }
       } catch (error) {
         if (spend && reserved) {
-          await spend.guard.releaseCall(callId);
+          reserved = false;
+          try {
+            if (error instanceof RuntimeCallError && error.usage !== undefined) {
+              await this.settleCallUsage(
+                spend,
+                callId,
+                node.id,
+                runtime.getModel(),
+                error.usage,
+                events,
+                control,
+              );
+            } else if (error instanceof RuntimeCallError && error.usageUnknown) {
+              await spend.guard.markCallUsageUnknown(callId, error.usageUnknownReason);
+            } else {
+              await spend.guard.releaseCall(callId);
+            }
+          } catch (settlementError) {
+            console.error(JSON.stringify({
+              type: 'spend_settlement_failed',
+              nodeId: node.id,
+              callId,
+              error: settlementError instanceof Error ? settlementError.message : String(settlementError),
+            }));
+          }
         }
         execution.status = 'failed';
         execution.error = error instanceof Error ? error.message : String(error);
@@ -380,6 +388,42 @@ export class DagExecutor {
         timer.clear();
       }
     }
+  }
+
+  private async settleCallUsage(
+    spend: NonNullable<DagExecutorConfig['hfSpend']>,
+    callId: string,
+    nodeId: string,
+    model: string,
+    usage: RuntimeUsage,
+    events: DagExecutionEvent[],
+    control: RunControl,
+  ): Promise<void> {
+    control.seq += 1;
+    const finished = await spend.guard.finishCall({
+      callId,
+      runId: spend.runId,
+      seq: control.seq,
+      nodeId,
+      model,
+      inputTokens: usage.promptTokens,
+      outputTokens: usage.completionTokens,
+      cachedInputTokens: usage.cachedTokens ?? 0,
+    });
+    await this.postEvent(events, control, {
+      timestamp: Date.now(),
+      type: 'model_call',
+      nodeId,
+      data: {
+        nodeId,
+        model,
+        callId,
+        inputTokens: usage.promptTokens,
+        outputTokens: usage.completionTokens,
+        cachedInputTokens: usage.cachedTokens ?? 0,
+        usd: finished.costUsd,
+      },
+    });
   }
 
   private createAgent(runtime: Runtime, _node: DagNode): DagAgent {
@@ -436,7 +480,10 @@ export class DagExecutor {
   private timeout(ms: number): { promise: Promise<never>; clear: () => void } {
     let handle: ReturnType<typeof setTimeout> | undefined;
     const promise = new Promise<never>((_, reject) => {
-      handle = setTimeout(() => reject(new Error('Timeout')), ms);
+      handle = setTimeout(
+        () => reject(new RuntimeCallError('Timeout', { usageUnknown: true, usageUnknownReason: 'node_timeout' })),
+        ms,
+      );
       // Do not keep the event loop alive solely for this timer.
       handle.unref();
     });

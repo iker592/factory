@@ -142,7 +142,9 @@ export class DocumentSpendLedger {
       }
       const reservedUsd = readNumber(existing, 'reservedUsd');
       const nextTotal = totalUsd - reservedUsd + input.costUsd;
-      const prior = existing ?? {};
+      const prior: Record<string, unknown> = { ...(existing ?? {}) };
+      delete prior['usageUnknown'];
+      delete prior['usageUnknownReason'];
       tx.set(callPath, {
         ...prior,
         state: 'settled',
@@ -161,15 +163,42 @@ export class DocumentSpendLedger {
     });
   }
 
+  /**
+   * Keep a reservation counted against the monthly cap when a call may have
+   * run but its actual token usage could not be determined.
+   */
+  async markUsageUnknown(
+    month: string,
+    callId: string,
+    updatedAt: string,
+    reason?: string,
+  ): Promise<void> {
+    await this.db.transaction(async (tx): Promise<void> => {
+      const callPath = spendCallPath(month, callId);
+      const callSnap = await tx.get(callPath);
+      const existing = callSnap.data();
+      if (readState(existing) !== 'reserved') return;
+      tx.set(callPath, {
+        ...existing,
+        state: 'reserved',
+        usageUnknown: true,
+        ...(reason !== undefined ? { usageUnknownReason: reason } : {}),
+        ts: updatedAt,
+      });
+    });
+  }
+
   async release(month: string, callId: string, updatedAt: string): Promise<void> {
     await this.db.transaction(async (tx): Promise<void> => {
       const monthPath = spendMonthPath(month);
       const callPath = spendCallPath(month, callId);
       const monthSnap = await tx.get(monthPath);
       const callSnap = await tx.get(callPath);
-      if (readState(callSnap.data()) !== 'reserved') return;
+      const existing = callSnap.data();
+      if (readState(existing) !== 'reserved') return;
+      if (existing?.['usageUnknown'] === true) return;
       const totalUsd = readNumber(monthSnap.data(), 'totalUsd');
-      const reservedUsd = readNumber(callSnap.data(), 'reservedUsd');
+      const reservedUsd = readNumber(existing, 'reservedUsd');
       tx.delete(callPath);
       tx.set(monthPath, {
         totalUsd: totalUsd - reservedUsd,

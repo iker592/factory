@@ -61,14 +61,48 @@ export interface ErrorEvent {
   };
 }
 
+export interface RuntimeUsage {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens?: number;
+  totalTokens: number;
+}
+
+export interface RuntimeCallErrorOptions {
+  /** Known token usage incurred before the call failed. */
+  usage?: RuntimeUsage;
+  /** True when the call may have run model turns but usage could not be determined. */
+  usageUnknown?: boolean;
+  /** Short machine-readable reason when usageUnknown is true. */
+  usageUnknownReason?: string;
+  /** Optional underlying error cause. */
+  cause?: unknown;
+}
+
+/**
+ * Typed error thrown by a Runtime when a call fails after potentially
+ * incurring model spend, so DagExecutor can settle known usage or keep
+ * unknown-usage reservations counted against the monthly cap.
+ */
+export class RuntimeCallError extends Error {
+  readonly usage?: RuntimeUsage;
+  readonly usageUnknown: boolean;
+  readonly usageUnknownReason?: string;
+
+  constructor(message: string, options: RuntimeCallErrorOptions = {}) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'RuntimeCallError';
+    if (options.usage !== undefined) this.usage = options.usage;
+    this.usageUnknown = options.usageUnknown ?? false;
+    if (options.usageUnknownReason !== undefined) {
+      this.usageUnknownReason = options.usageUnknownReason;
+    }
+  }
+}
+
 export interface CompletionResponse {
   content: string;
-  usage: {
-    promptTokens: number;
-    completionTokens: number;
-    cachedTokens?: number;
-    totalTokens: number;
-  };
+  usage: RuntimeUsage;
   cacheInfo?: {
     cacheHit: boolean;
     cacheCreated: boolean;

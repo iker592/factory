@@ -41,7 +41,16 @@ export { StreamWriter, StreamReader } from './streaming.js';
 export { BudgetGuard, BudgetExceededError, estimateCost } from './usage.js';
 export { DEFAULT_ROLE_CONFIG, loadRoleConfig, getModelConfig, validateApiKeys } from './config.js';
 
-export type { Runtime, RuntimeMessage, CompletionRequest, CompletionResponse, StreamEvent } from './runtime.js';
+export { RuntimeCallError } from './runtime.js';
+export type {
+  Runtime,
+  RuntimeMessage,
+  RuntimeUsage,
+  RuntimeCallErrorOptions,
+  CompletionRequest,
+  CompletionResponse,
+  StreamEvent,
+} from './runtime.js';
 export type { SwarmRole, ModelConfig, RoleConfig } from './config.js';
 export type { UsageRecord } from './usage.js';
 export { HF_PRICES, DEFAULT_HF_MONTHLY_CAP_USD } from './hf-prices.js';
@@ -79,6 +88,7 @@ export {
   DEFAULT_GKE_PROJECT_ID,
   DEFAULT_GKE_NAMESPACE,
   DEFAULT_BOTY_KERNEL_IMAGE,
+  DEFAULT_LOG_READ_TIMEOUT_MS,
 } from './gke-boty-runner.js';
 export type {
   GkeBotyRunnerConfig,
