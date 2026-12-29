@@ -57,6 +57,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override directory containing benchmark tasks",
     )
     parser.add_argument(
+        "--list-tasks",
+        action="store_true",
+        help="List discovered benchmark task IDs and exit without running any harness",
+    )
+    parser.add_argument(
         "--max-total-usd",
         type=float,
         default=DEFAULT_MAX_TOTAL_USD,
@@ -136,6 +141,11 @@ def main(argv: list[str] | None = None) -> int:
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+
+    if args.list_tasks:
+        for task in tasks:
+            print(task.task_id)
+        return 0
 
     work_root = (args.output_dir / "sessions") if args.keep_sessions else None
 
