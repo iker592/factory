@@ -11,7 +11,16 @@ import time
 import urllib.request
 from pathlib import Path
 
-import pytest
+try:  # pragma: no cover - exercised implicitly by whichever branch applies
+    import pytest
+except ModuleNotFoundError:  # pragma: no cover - offline environments lack pytest
+    from _pytest_shim import mark, raises  # type: ignore[assignment]
+
+    class _PytestShim:
+        raises = staticmethod(raises)
+        mark = mark
+
+    pytest = _PytestShim()  # type: ignore[assignment]
 
 from boty_bench.tasks import discover_tasks, run_verify, stage_workspace
 
