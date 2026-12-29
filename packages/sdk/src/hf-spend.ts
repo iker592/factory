@@ -260,6 +260,12 @@ export class HfSpendGuard {
     await this.ledger.release(month, callId, this.now().toISOString());
   }
 
+  async markCallUsageUnknown(callId: string, reason?: string): Promise<void> {
+    assertCallId(callId);
+    const month = utcMonthId(this.now());
+    await this.ledger.markUsageUnknown(month, callId, this.now().toISOString(), reason);
+  }
+
   async emitRunDone(input: {
     runId: string;
     seq: number;
