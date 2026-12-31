@@ -5,4 +5,5 @@ pub mod kernel;
 pub mod llm;
 pub mod pricing;
 pub mod server;
+pub mod telemetry;
 pub mod transcript;

@@ -54,6 +54,8 @@ pub enum KernelEvent {
         turns: u32,
         total_cost_usd: f64,
         result_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
     },
     Error {
         message: String,

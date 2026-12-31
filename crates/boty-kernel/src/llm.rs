@@ -29,6 +29,7 @@ pub struct LlmResponse {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
+    pub finish_reason: Option<String>,
 }
 
 pub struct LlmClient {
@@ -138,6 +139,7 @@ impl LlmClient {
         let mut content = String::new();
         let mut tool_acc: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         let mut usage = TokenUsage::default();
+        let mut finish_reason: Option<String> = None;
         let mut line_buf = String::new();
         let mut stream = response.bytes_stream();
 
@@ -168,6 +170,7 @@ impl LlmClient {
                         &mut content,
                         &mut tool_acc,
                         &mut usage,
+                        &mut finish_reason,
                         &mut on_delta,
                     );
                 }
@@ -183,6 +186,7 @@ impl LlmClient {
                         &mut content,
                         &mut tool_acc,
                         &mut usage,
+                        &mut finish_reason,
                         &mut on_delta,
                     );
                 }
@@ -203,6 +207,7 @@ impl LlmClient {
             },
             tool_calls,
             usage,
+            finish_reason,
         })
     }
 
@@ -270,6 +275,7 @@ impl LlmClient {
         let mut content = String::new();
         let mut tool_acc: BTreeMap<String, PartialToolCall> = BTreeMap::new();
         let mut usage = TokenUsage::default();
+        let mut finish_reason: Option<String> = None;
         let mut line_buf = String::new();
         let mut stream = response.bytes_stream();
 
@@ -300,6 +306,7 @@ impl LlmClient {
                         &mut content,
                         &mut tool_acc,
                         &mut usage,
+                        &mut finish_reason,
                         &mut on_delta,
                     );
                 }
@@ -320,6 +327,7 @@ impl LlmClient {
             },
             tool_calls,
             usage,
+            finish_reason,
         })
     }
 }
@@ -353,6 +361,7 @@ fn process_chat_chunk<F: FnMut(&str)>(
     content: &mut String,
     tool_acc: &mut BTreeMap<usize, PartialToolCall>,
     usage: &mut TokenUsage,
+    finish_reason: &mut Option<String>,
     on_delta: &mut F,
 ) {
     if let Some(u) = val.get("usage").and_then(|v| v.as_object()) {
@@ -361,6 +370,11 @@ fn process_chat_chunk<F: FnMut(&str)>(
 
     if let Some(choices) = val.get("choices").and_then(|v| v.as_array()) {
         if let Some(first) = choices.first() {
+            if let Some(reason) = first.get("finish_reason").and_then(|v| v.as_str()) {
+                if !reason.is_empty() {
+                    *finish_reason = Some(reason.to_string());
+                }
+            }
             if let Some(delta) = first.get("delta") {
                 if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
                     if !text.is_empty() {
@@ -400,10 +414,15 @@ fn parse_non_streaming_chat<F: FnMut(&str)>(
         .map(parse_usage_object)
         .unwrap_or_default();
 
-    let message = val
+    let first_choice = val
         .get("choices")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let finish_reason = first_choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let message = first_choice
         .and_then(|c| c.get("message"))
         .ok_or_else(|| LlmError::Parse("missing choices[0].message".to_string()))?;
 
@@ -448,6 +467,7 @@ fn parse_non_streaming_chat<F: FnMut(&str)>(
         content,
         tool_calls,
         usage,
+        finish_reason,
     })
 }
 
@@ -456,6 +476,7 @@ fn process_responses_event<F: FnMut(&str)>(
     content: &mut String,
     tool_acc: &mut BTreeMap<String, PartialToolCall>,
     usage: &mut TokenUsage,
+    finish_reason: &mut Option<String>,
     on_delta: &mut F,
 ) {
     let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -527,6 +548,15 @@ fn process_responses_event<F: FnMut(&str)>(
             }
         }
         "response.completed" => {
+            if let Some(status) = val
+                .get("response")
+                .and_then(|r| r.get("status"))
+                .and_then(|v| v.as_str())
+            {
+                *finish_reason = Some(status.to_string());
+            } else {
+                *finish_reason = Some("completed".to_string());
+            }
             if let Some(u) = val
                 .get("response")
                 .and_then(|r| r.get("usage"))
@@ -549,6 +579,12 @@ fn parse_non_streaming_responses<F: FnMut(&str)>(
         .and_then(|v| v.as_object())
         .map(parse_usage_object)
         .unwrap_or_default();
+
+    let finish_reason = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| Some("completed".to_string()));
 
     let mut content = String::new();
     let mut tool_calls = Vec::new();
@@ -602,6 +638,7 @@ fn parse_non_streaming_responses<F: FnMut(&str)>(
         },
         tool_calls,
         usage,
+        finish_reason,
     })
 }
 
