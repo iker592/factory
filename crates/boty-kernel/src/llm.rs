@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ApiMode, RunConfig};
+use crate::config::{ApiMode, Mode, RunConfig};
 use crate::pricing::TokenUsage;
 use crate::transcript::{Message, ToolCall, ToolCallFunction};
 
@@ -22,6 +22,8 @@ pub enum LlmError {
     Parse(String),
     #[error("request cancelled")]
     Cancelled,
+    #[error("config error: {0}")]
+    Config(#[from] crate::config::ConfigError),
 }
 
 #[derive(Debug, Clone)]
@@ -87,11 +89,12 @@ impl LlmClient {
     {
         let base = config.base_url.trim_end_matches('/');
         let url = format!("{base}/chat/completions");
+        let mode = config.resolved_mode()?;
 
         let mut payload = json!({
             "model": config.model,
             "messages": messages,
-            "tools": [bash_tool_chat_schema()],
+            "tools": tool_schemas_chat(mode),
             "stream": true,
             "stream_options": { "include_usage": true }
         });
@@ -221,12 +224,13 @@ impl LlmClient {
     {
         let base = config.base_url.trim_end_matches('/');
         let url = format!("{base}/responses");
+        let mode = config.resolved_mode()?;
 
         let input_items = messages_to_responses_input(messages);
         let mut payload = json!({
             "model": config.model,
             "input": input_items,
-            "tools": [bash_tool_responses_schema()],
+            "tools": tool_schemas_responses(mode),
             "stream": true
         });
         if let Some(temp) = config.temperature {
@@ -716,6 +720,85 @@ fn messages_to_responses_input(messages: &[Message]) -> Vec<Value> {
         }
     }
     items
+}
+
+/// Tool list for the chat-completions API, chosen by the run mode.
+pub fn tool_schemas_chat(mode: Mode) -> Vec<Value> {
+    let mut tools = vec![bash_tool_chat_schema()];
+    if mode == Mode::Standard {
+        tools.push(edit_tool_chat_schema());
+    }
+    tools
+}
+
+/// Tool list for the responses API, chosen by the run mode.
+pub fn tool_schemas_responses(mode: Mode) -> Vec<Value> {
+    let mut tools = vec![bash_tool_responses_schema()];
+    if mode == Mode::Standard {
+        tools.push(edit_tool_responses_schema());
+    }
+    tools
+}
+
+/// Names of the tools exposed in `mode`.
+pub fn tool_names(mode: Mode) -> Vec<&'static str> {
+    match mode {
+        Mode::Freehand => vec!["bash"],
+        Mode::Standard => vec!["bash", "edit"],
+    }
+}
+
+fn edit_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "File path relative to the workspace root."
+            },
+            "old_string": {
+                "type": "string",
+                "description": "Exact text to replace; must occur exactly once in the file."
+            },
+            "new_string": {
+                "type": "string",
+                "description": "Replacement text (may be empty to delete)."
+            },
+            "create": {
+                "type": "boolean",
+                "description": "Create the file instead of editing it (fails if it exists)."
+            },
+            "content": {
+                "type": "string",
+                "description": "Initial content when create is true."
+            },
+            "diff": {
+                "type": "string",
+                "description": "Optional unified diff to apply instead of old_string/new_string."
+            }
+        },
+        "required": ["path"]
+    })
+}
+
+fn edit_tool_chat_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "Cheap targeted edit: replace one exact old_string with new_string, create a file, or apply a unified diff. Prefer this over bash heredocs for edits.",
+            "parameters": edit_tool_parameters()
+        }
+    })
+}
+
+fn edit_tool_responses_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "edit",
+        "description": "Cheap targeted edit: replace one exact old_string with new_string, create a file, or apply a unified diff. Prefer this over bash heredocs for edits.",
+        "parameters": edit_tool_parameters()
+    })
 }
 
 fn bash_tool_chat_schema() -> Value {

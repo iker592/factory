@@ -229,6 +229,41 @@ fn text_chunks(text: &str) -> Vec<String> {
     ]
 }
 
+fn named_tool_call_chunks(call_id: &str, name: &str, args: Value) -> Vec<String> {
+    vec![
+        json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args.to_string() }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        })
+        .to_string(),
+        json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 50,
+                "prompt_tokens_details": { "cached_tokens": 0 }
+            }
+        })
+        .to_string(),
+        "[DONE]".to_string(),
+    ]
+}
+
 fn run_config(base_url: String) -> RunConfig {
     RunConfig {
         base_url,
@@ -1067,5 +1102,71 @@ fn tracing_stays_off_locally_without_a_gcp_project() {
     assert_eq!(
         with_trace_env(&[("GCP_PROJECT_ID", "   ")], resolve_endpoint),
         None
+    );
+}
+
+/// Edit-tool calls get a `boty.edit_call` span with name, path, bytes changed
+/// and outcome, and its attributes are redacted through the single choke point.
+#[tokio::test]
+async fn edit_call_span_is_recorded_and_redacted() {
+    let secret_path = "ghp_FakeToken123456.txt";
+    let base_url = spawn_mock_llm(vec![
+        named_tool_call_chunks(
+            "call_edit",
+            "edit",
+            json!({
+                "path": secret_path,
+                "create": true,
+                "content": "hello\n"
+            }),
+        ),
+        text_chunks("done"),
+    ])
+    .await;
+
+    let (provider, exporter) = test_provider();
+    let telemetry = Telemetry::from_provider(provider);
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut config = run_config(base_url);
+    config.mode = boty_kernel::config::Mode::Standard;
+
+    Kernel::new()
+        .with_telemetry(telemetry)
+        .run_task(
+            "sess-edit-span",
+            &session_dir,
+            &workdir,
+            &config,
+            "create a file",
+            CancellationToken::new(),
+            |_ev| {},
+        )
+        .await
+        .expect("run should succeed");
+
+    let spans = exporter.get_finished_spans().expect("finished spans");
+    let edit = spans
+        .iter()
+        .find(|s| s.name == "boty.edit_call")
+        .expect("boty.edit_call span");
+    assert_eq!(attr_str(edit, "boty.edit.name").as_deref(), Some("create"));
+    assert_eq!(attr_str(edit, "boty.edit.outcome").as_deref(), Some("ok"));
+    assert_eq!(
+        attr_str(edit, "boty.edit.bytes_changed").as_deref(),
+        Some("6")
+    );
+    let path = attr_str(edit, "boty.edit.path").expect("path attribute");
+    assert!(
+        !path.contains("ghp_FakeToken123456"),
+        "path attribute leaked a secret: {path}"
+    );
+    assert!(
+        path.contains(".txt"),
+        "path attribute lost the file: {path}"
     );
 }

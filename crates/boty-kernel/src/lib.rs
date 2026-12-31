@@ -1,5 +1,6 @@
 pub mod bash;
 pub mod config;
+pub mod edit;
 pub mod events;
 pub mod kernel;
 pub mod llm;
