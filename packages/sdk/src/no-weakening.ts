@@ -18,7 +18,12 @@ export interface Violation {
 const VITEST_DEFAULT_MS = 5000;
 
 function git(args: string[], cwd: string): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 }
 
 /** True when `baseRef` and `HEAD` share history (a three-dot diff is possible). */
@@ -179,6 +184,13 @@ const TEST_FILE = /(^|\/)(tests?|__tests__)\//;
 const TEST_FILE_NAME = /(^|\/)([^/]*\.(test|spec)\.[cm]?[jt]sx?|conftest\.py|(vitest|jest)\.config\.[cm]?[jt]s)$/;
 const FAKE_HARNESS_NAME = /(shim|fake_pytest)/i;
 
+/** The gate's own files, which may be created when the base tree has no gate. */
+const GATE_CREATION_FILES: RegExp[] = [
+  /(^|\/)packages\/sdk\/src\/no-weakening\.ts$/,
+  /(^|\/)tests\/no-weakening\.test\.ts$/,
+  /(^|\/)apps\/ui\/tsconfig\.eslint-probe\.json$/,
+];
+
 /** Files that make up the gate itself; touching any of them is a violation. */
 const GATE_FILES: RegExp[] = [
   /(^|\/)packages\/sdk\/src\/no-weakening\.ts$/,
@@ -225,11 +237,13 @@ export function countAllowAttributesIn(text: string): number {
 /** Pure tree-level checks: gate edits, deleted tests, and test-case shrinkage. */
 export function scanTreeChanges(
   changes: TreeChange[],
-  counts: { baseTestCases: number; headTestCases: number },
+  counts: { baseTestCases: number; headTestCases: number; gateExistsOnBase?: boolean },
 ): Violation[] {
   const violations: Violation[] = [];
+  const gateExistsOnBase = counts.gateExistsOnBase ?? true;
   for (const change of changes) {
-    if (GATE_FILES.some((p) => p.test(change.file))) {
+    const createsGate = !gateExistsOnBase && GATE_CREATION_FILES.some((p) => p.test(change.file));
+    if (!createsGate && GATE_FILES.some((p) => p.test(change.file))) {
       violations.push({
         rule: 'gate-modified',
         file: change.file,
@@ -304,6 +318,16 @@ function changedFiles(range: string, cwd: string): TreeChange[] {
   return changes;
 }
 
+/** True when `treeish` contains `file`. */
+function treeHasFile(treeish: string, file: string, cwd: string): boolean {
+  try {
+    git(['cat-file', '-e', `${treeish}:${file}`], cwd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Count test cases across every source file in a tree-ish. */
 function countTestCasesInTree(treeish: string, cwd: string): number {
   const files = git(['ls-tree', '-r', '--name-only', treeish], cwd)
@@ -338,14 +362,16 @@ export function scanDiff(opts: { range: string; baseRef: string; cwd: string }):
     return baseCache.get(file) ?? null;
   };
   const headRef = range.includes('...') ? range.split('...')[1] ?? 'HEAD' : 'HEAD';
+  const mergeBase = git(['merge-base', baseRef, headRef], cwd).trim();
   const lineViolations = scanAddedLines(
     parseAddedLines(diff),
     baseContent,
     parseRemovedLines(diff),
   );
   const treeViolations = scanTreeChanges(changedFiles(range, cwd), {
-    baseTestCases: countTestCasesInTree(baseRef, cwd),
+    baseTestCases: countTestCasesInTree(mergeBase, cwd),
     headTestCases: countTestCasesInTree(headRef, cwd),
+    gateExistsOnBase: treeHasFile(mergeBase, 'packages/sdk/src/no-weakening.ts', cwd),
   });
   return [...lineViolations, ...treeViolations];
 }

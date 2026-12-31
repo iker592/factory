@@ -271,6 +271,76 @@ describe('no-weakening check', () => {
     ]);
   });
 
+  it('allows creating the gate when the base tree has no gate yet', () => {
+    const changes = [
+      { file: 'packages/sdk/src/no-weakening.ts', status: 'A' },
+      { file: 'tests/no-weakening.test.ts', status: 'A' },
+      { file: 'apps/ui/tsconfig.eslint-probe.json', status: 'A' },
+    ];
+    const created = scanTreeChanges(changes, {
+      baseTestCases: 1,
+      headTestCases: 1,
+      gateExistsOnBase: false,
+    });
+    expect(created).toEqual([]);
+    // Once the base tree already has the gate, the same changes are violations.
+    const modified = scanTreeChanges(changes, {
+      baseTestCases: 1,
+      headTestCases: 1,
+      gateExistsOnBase: true,
+    });
+    expect(modified.filter((v) => v.rule === 'gate-modified').map((v) => v.file)).toEqual([
+      'packages/sdk/src/no-weakening.ts',
+      'tests/no-weakening.test.ts',
+      'apps/ui/tsconfig.eslint-probe.json',
+    ]);
+  });
+
+  it('compares test-case counts against the merge base, not current origin/main', () => {
+    const root = mkdtempSync(join(tmpdir(), 'no-weakening-mergebase-'));
+    const origin = join(root, 'origin.git');
+    const work = join(root, 'work');
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+    };
+    const run = (args: string[], cwd: string): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      run(['init', '--bare', '-b', 'main', origin], root);
+      run(['init', '-b', 'main', work], root);
+      run(['remote', 'add', 'origin', origin], work);
+      writeFileSync(join(work, 'a.test.ts'), "it('one', () => {});\n");
+      run(['add', '.'], work);
+      run(['commit', '-m', 'base'], work);
+      run(['push', 'origin', 'main'], work);
+      // The branch adds a test of its own and removes nothing.
+      run(['checkout', '-b', 'feature'], work);
+      writeFileSync(join(work, 'b.test.ts'), "it('two', () => {});\n");
+      run(['add', '.'], work);
+      run(['commit', '-m', 'feature'], work);
+      // Meanwhile main gains tests after the branch point.
+      run(['checkout', 'main'], work);
+      writeFileSync(join(work, 'c.test.ts'), "it('three', () => {});\nit('four', () => {});\n");
+      run(['add', '.'], work);
+      run(['commit', '-m', 'main gains tests'], work);
+      run(['push', 'origin', 'main'], work);
+      run(['checkout', 'feature'], work);
+      run(['fetch', 'origin', 'main:refs/remotes/origin/main'], work);
+
+      const violations = scanDiff({ range: 'origin/main...HEAD', baseRef: 'origin/main', cwd: work });
+      expect(violations.map((v) => v.rule)).not.toContain('test-case-decrease');
+      expect(violations).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('reports no weakening in this branch diff against origin/main', () => {
     ensureBaseRef('origin/main', REPO_ROOT);
     const violations = scanDiff({ range: 'origin/main...HEAD', baseRef: 'origin/main', cwd: REPO_ROOT });
