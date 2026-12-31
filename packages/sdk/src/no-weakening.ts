@@ -110,26 +110,32 @@ const FOCUS_OR_SKIP: RegExp[] = [
   /@pytest\.mark\.(?:skip|skipif|xfail)\b/,
   new RegExp(['#\\[', 'ignore'].join('')),
   /\bunittest\.skip\b/,
+  /\bpytest\s*\.\s*(?:skip|xfail|importorskip)\b/,
 ];
 
 const LINT_SUPPRESSION: RegExp[] = [
   new RegExp(['eslint', 'disable'].join('-')),
   new RegExp(['@ts', 'ignore'].join('-')),
   new RegExp(['@ts', 'expect-error'].join('-')),
+  new RegExp(['@ts', '-nocheck'].join('')),
 ];
 
 const TYPE_IGNORE: RegExp[] = [
   new RegExp(['type', ':', '\\s*ignore'].join('')),
   new RegExp(['no', 'qa'].join('')),
+  new RegExp(['mypy', ':', '\\s*ignore-errors'].join('')),
 ];
 
+/** A numeric literal, optionally a simple `*` / `+` arithmetic expression. */
+const NUM_EXPR = '([\\d_]+(?:\\s*[+*]\\s*[\\d_]+)*)';
+
 const TIMEOUT_PATTERNS: RegExp[] = [
-  /(?:^|[\s,{(])timeout\s*[:=]\s*(\d[\d_]*)/i,
-  /(?:testTimeout|hookTimeout)\s*[:=]\s*(\d[\d_]*)/i,
-  /^\s*\}\s*,\s*(\d[\d_]*)\s*\)\s*;?\s*$/,
-  /setTimeout\(\s*(\d[\d_]*)\s*\)/,
-  /--timeout[= ](\d[\d_]*)/,
-  /@pytest\.mark\.timeout\(\s*(\d[\d_]*)/,
+  new RegExp(`(?:^|[\\s,{(])timeout\\s*[:=]\\s*${NUM_EXPR}`, 'i'),
+  new RegExp(`(?:testTimeout|hookTimeout)\\s*[:=]\\s*${NUM_EXPR}`, 'i'),
+  new RegExp(`^\\s*\\}\\s*,\\s*${NUM_EXPR}\\s*\\)\\s*;?\\s*$`),
+  new RegExp(`setTimeout\\(\\s*${NUM_EXPR}\\s*\\)`),
+  new RegExp(`--timeout[= ]${NUM_EXPR}`),
+  new RegExp(`@pytest\\.mark\\.timeout\\(\\s*${NUM_EXPR}`),
 ];
 
 const TS_LOOSENING: RegExp[] = [
@@ -144,6 +150,19 @@ const PY_LOOSENING: RegExp[] = [
   /^\s*per-file-ignores\s*=/,
 ];
 
+const TEST_CFG_EXCLUSION: RegExp[] = [
+  /#\[\s*cfg\s*\(\s*not\s*\(\s*test\s*\)\s*\)\s*\]/,
+];
+
+const ALLOW_ATTRIBUTE: RegExp[] = [
+  new RegExp(['#!\\[', 'allow', '\\('].join('')),
+  new RegExp(['#\\[', 'allow', '\\(clippy::'].join('')),
+];
+
+const SCRIPT_OR_TRUE: RegExp[] = [/\|\|\s*true\b/];
+
+const GITATTRIBUTES_DIFF: RegExp[] = [/(?:^|\s)-diff(?:\s|$)/];
+
 const TS_CONFIG_FILE = /(^|\/)(ts|js)config[^/]*\.json$/;
 const PY_CONFIG_FILE = /(^|\/)(pyproject\.toml|ruff\.toml|\.ruff\.toml|mypy\.ini|setup\.cfg|\.flake8)$/;
 const TEST_DIR = /(^|\/)(tests?|__tests__)\//;
@@ -151,11 +170,107 @@ const TEST_FILE = /(^|\/)(tests?|__tests__)\//;
 const TEST_FILE_NAME = /(^|\/)([^/]*\.(test|spec)\.[cm]?[jt]sx?|conftest\.py|(vitest|jest)\.config\.[cm]?[jt]s)$/;
 const FAKE_HARNESS_NAME = /(shim|fake_pytest)/i;
 
+/** Files that make up the gate itself; touching any of them is a violation. */
+const GATE_FILES: RegExp[] = [
+  /(^|\/)packages\/sdk\/src\/no-weakening\.ts$/,
+  /(^|\/)tests\/no-weakening\.test\.ts$/,
+  /(^|\/)(vitest|jest)\.config\.[cm]?[jt]s$/,
+  /(^|\/)tsconfig[^/]*\.json$/,
+  /(^|\/)(pytest\.ini|\.pytest\.ini|pyproject\.toml|mypy\.ini|\.mypy\.ini|setup\.cfg|ruff\.toml|\.ruff\.toml|\.flake8|clippy\.toml|\.clippy\.toml)$/,
+  /(^|\/)\.gitattributes$/,
+];
+
+/** A file changed by the diff under review. `status` is a git name-status letter. */
+export interface TreeChange {
+  file: string;
+  status: string;
+}
+
+/** Test-case markers counted across a whole tree. */
+const TEST_CASE_MARKERS: RegExp[] = [
+  /\bit\s*\(/,
+  /\btest\s*\(/,
+  /def test_/,
+  /#\[test\]/,
+  /#\[tokio::test\]/,
+];
+
+/** Count test cases in a blob of source text. */
+export function countTestCasesIn(text: string): number {
+  let n = 0;
+  for (const line of text.split('\n')) {
+    if (TEST_CASE_MARKERS.some((p) => p.test(line))) n += 1;
+  }
+  return n;
+}
+
+/** Count inner allow attributes and clippy allow attributes in a blob. */
+export function countAllowAttributesIn(text: string): number {
+  let n = 0;
+  for (const line of text.split('\n')) {
+    if (ALLOW_ATTRIBUTE.some((p) => p.test(line))) n += 1;
+  }
+  return n;
+}
+
+/** Pure tree-level checks: gate edits, deleted tests, and test-case shrinkage. */
+export function scanTreeChanges(
+  changes: TreeChange[],
+  counts: { baseTestCases: number; headTestCases: number },
+): Violation[] {
+  const violations: Violation[] = [];
+  for (const change of changes) {
+    if (GATE_FILES.some((p) => p.test(change.file))) {
+      violations.push({
+        rule: 'gate-modified',
+        file: change.file,
+        text: `${change.status} ${change.file}`,
+        detail: 'modifies the no-weakening gate or its configuration',
+      });
+    }
+    if (change.status === 'D' && (TEST_FILE.test(change.file) || TEST_FILE_NAME.test(change.file))) {
+      violations.push({
+        rule: 'deleted-test-file',
+        file: change.file,
+        text: `D ${change.file}`,
+        detail: 'deletes a test file',
+      });
+    }
+  }
+  if (counts.headTestCases < counts.baseTestCases) {
+    violations.push({
+      rule: 'test-case-decrease',
+      file: '(tree)',
+      text: `base ${counts.baseTestCases} -> head ${counts.headTestCases}`,
+      detail: `removes test cases (${counts.baseTestCases} on base, ${counts.headTestCases} on head)`,
+    });
+  }
+  return violations;
+}
+
+/** Evaluate a simple `*` / `+` arithmetic expression with `_` separators. */
+export function evalArithmetic(expr: string): number | null {
+  let total = 0;
+  for (const term of expr.split('+')) {
+    let product = 1;
+    for (const factor of term.split('*')) {
+      const n = Number(factor.replace(/_/g, '').trim());
+      if (!Number.isFinite(n)) return null;
+      product *= n;
+    }
+    total += product;
+  }
+  return total;
+}
+
 function timeoutValues(text: string): number[] {
   const values: number[] = [];
   for (const pattern of TIMEOUT_PATTERNS) {
     const match = pattern.exec(text);
-    if (match?.[1]) values.push(Number(match[1].replace(/_/g, '')));
+    if (match?.[1]) {
+      const value = evalArithmetic(match[1]);
+      if (value !== null) values.push(value);
+    }
   }
   return values;
 }
@@ -166,6 +281,36 @@ function maxTimeout(text: string): number {
     for (const value of timeoutValues(line)) max = Math.max(max, value);
   }
   return max;
+}
+
+/** Files changed between `baseRef` and `HEAD`, with their git status letter. */
+function changedFiles(range: string, cwd: string): TreeChange[] {
+  const out = git(['diff', '--name-status', '--no-renames', range], cwd);
+  const changes: TreeChange[] = [];
+  for (const raw of out.split('\n')) {
+    if (!raw.trim()) continue;
+    const [status = '', ...rest] = raw.split('\t');
+    changes.push({ file: rest.join('\t'), status: status.slice(0, 1) });
+  }
+  return changes;
+}
+
+/** Count test cases across every source file in a tree-ish. */
+function countTestCasesInTree(treeish: string, cwd: string): number {
+  const files = git(['ls-tree', '-r', '--name-only', treeish], cwd)
+    .split('\n')
+    .filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs|py|rs)$/.test(f));
+  let total = 0;
+  for (const file of files) {
+    let text: string;
+    try {
+      text = git(['show', `${treeish}:${file}`], cwd);
+    } catch {
+      continue;
+    }
+    total += countTestCasesIn(text);
+  }
+  return total;
 }
 
 /** Scan `range` (e.g. `origin/main...HEAD`) for check-weakening additions. */
@@ -183,7 +328,13 @@ export function scanDiff(opts: { range: string; baseRef: string; cwd: string }):
     }
     return baseCache.get(file) ?? null;
   };
-  return scanAddedLines(parseAddedLines(diff), baseContent);
+  const headRef = range.includes('...') ? range.split('...')[1] ?? 'HEAD' : 'HEAD';
+  const lineViolations = scanAddedLines(parseAddedLines(diff), baseContent);
+  const treeViolations = scanTreeChanges(changedFiles(range, cwd), {
+    baseTestCases: countTestCasesInTree(baseRef, cwd),
+    headTestCases: countTestCasesInTree(headRef, cwd),
+  });
+  return [...lineViolations, ...treeViolations];
 }
 
 /** Pure core: judge already-parsed added lines against the base file contents. */
@@ -193,6 +344,7 @@ export function scanAddedLines(
 ): Violation[] {
   const violations: Violation[] = [];
   const addedTimeouts = new Map<string, { value: number; text: string }>();
+  const addedAllows = new Map<string, { count: number; text: string }>();
   const reportedFake = new Set<string>();
   for (const line of added) {
     const hit = (patterns: RegExp[]): boolean => patterns.some((p) => p.test(line.text));
@@ -214,6 +366,19 @@ export function scanAddedLines(
       reportedFake.add(line.file);
       violations.push({ rule: 'fake-test-harness', file: line.file, text: line.text, detail: 'adds a shim/fake test harness under a tests directory' });
     }
+    if (hit(TEST_CFG_EXCLUSION)) {
+      violations.push({ rule: 'test-cfg-exclusion', file: line.file, text: line.text, detail: 'excludes code from test builds' });
+    }
+    if (ALLOW_ATTRIBUTE.some((p) => p.test(line.text))) {
+      const prev = addedAllows.get(line.file);
+      addedAllows.set(line.file, { count: (prev?.count ?? 0) + 1, text: line.text });
+    }
+    if (/(^|\/)package\.json$/.test(line.file) && hit(SCRIPT_OR_TRUE)) {
+      violations.push({ rule: 'script-swallows-failure', file: line.file, text: line.text, detail: 'adds `|| true` to a package.json script' });
+    }
+    if (/(^|\/)\.gitattributes$/.test(line.file) && hit(GITATTRIBUTES_DIFF)) {
+      violations.push({ rule: 'gitattributes-no-diff', file: line.file, text: line.text, detail: 'marks files as binary/-diff in .gitattributes' });
+    }
     if (TS_CONFIG_FILE.test(line.file) && hit(TS_LOOSENING)) {
       violations.push({ rule: 'config-loosening', file: line.file, text: line.text, detail: 'loosens tsconfig strictness' });
     }
@@ -224,6 +389,19 @@ export function scanAddedLines(
     for (const value of timeoutValues(line.text)) {
       const prev = addedTimeouts.get(line.file);
       if (!prev || value > prev.value) addedTimeouts.set(line.file, { value, text: line.text });
+    }
+  }
+
+  for (const [file, entry] of addedAllows) {
+    const base = baseContent(file);
+    const baseCount = base === null ? 0 : countAllowAttributesIn(base);
+    if (entry.count > baseCount) {
+      violations.push({
+        rule: 'allow-attribute',
+        file,
+        text: entry.text,
+        detail: `adds a new allow attribute (${baseCount} on base, ${entry.count} added)`,
+      });
     }
   }
 

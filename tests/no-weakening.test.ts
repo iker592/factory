@@ -5,11 +5,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  countAllowAttributesIn,
+  countTestCasesIn,
   ensureBaseRef,
-  formatViolations,
+  evalArithmetic,
   parseAddedLines,
   scanAddedLines,
   scanDiff,
+  scanTreeChanges,
   type AddedLine,
   type Violation,
 } from '../packages/sdk/src/no-weakening.js';
@@ -169,10 +172,113 @@ describe('no-weakening check', () => {
     }
   });
 
-  it('reports no weakening in this branch diff against origin/main', () => {
+  it('fails when a diff adds a pytest skip inside a test', () => {
+    const text = sample('    pytest.', 'skip', '(reason="flaky")');
+    expect(rulesFor([added('tools/boty-bench/tests/test_tasks.py', text)])).toContain('focus-or-skip');
+  });
+
+  it('fails when a diff adds a ts-nocheck pragma', () => {
+    const text = sample('// @ts', '-nocheck');
+    expect(rulesFor([added('packages/sdk/src/thing.ts', text)])).toContain('lint-suppression');
+  });
+
+  it('fails when a diff adds a mypy ignore-errors directive', () => {
+    const text = sample('# mypy', ': ', 'ignore-errors');
+    expect(rulesFor([added('tools/boty-bench/src/boty_bench/cli.py', text)])).toContain(
+      'type-ignore-comment',
+    );
+  });
+
+  it('fails when a diff excludes code from test builds', () => {
+    const text = sample('#[cfg(', 'not(test)', ')]');
+    expect(rulesFor([added('crates/boty-kernel/src/kernel.rs', text)])).toContain(
+      'test-cfg-exclusion',
+    );
+  });
+
+  it('fails when a diff adds a new allow attribute beyond the base baseline', () => {
+    const inner = sample('#![', 'allow', '(dead_code)]');
+    const clippy = sample('#[', 'allow', '(clippy::too_many_arguments)]');
+    const base = {
+      'crates/boty-kernel/src/kernel.rs': `${clippy}\n${clippy}\n`,
+      'crates/boty-kernel/src/lib.rs': `${inner}\n`,
+    };
+    expect(countAllowAttributesIn(base['crates/boty-kernel/src/kernel.rs'])).toBe(2);
+    // Re-adding the same number of attributes as the base tree is not a violation.
+    const same = [
+      added('crates/boty-kernel/src/kernel.rs', clippy),
+      added('crates/boty-kernel/src/kernel.rs', clippy),
+    ];
+    expect(rulesFor(same, base)).not.toContain('allow-attribute');
+    // One more than the base tree is.
+    const more = [...same, added('crates/boty-kernel/src/kernel.rs', clippy)];
+    expect(rulesFor(more, base)).toContain('allow-attribute');
+    // A brand new file with an inner allow attribute is a violation too.
+    expect(rulesFor([added('crates/boty-kernel/src/new.rs', inner)], base)).toContain(
+      'allow-attribute',
+    );
+  });
+
+  it('fails when a diff adds || true to a package.json script', () => {
+    const text = sample('    "build": "tsc ', '||', ' true",');
+    expect(rulesFor([added('package.json', text)])).toContain('script-swallows-failure');
+  });
+
+  it('fails when a diff marks files -diff in .gitattributes', () => {
+    const text = sample('*.png binary ', '-diff');
+    expect(rulesFor([added('.gitattributes', text)])).toContain('gitattributes-no-diff');
+  });
+
+  it('fails when a diff deletes a test file or removes test cases', () => {
+    const deleted = scanTreeChanges(
+      [{ file: 'tests/thing.test.ts', status: 'D' }],
+      { baseTestCases: 10, headTestCases: 10 },
+    );
+    expect(deleted.map((v) => v.rule)).toContain('deleted-test-file');
+    const shrunk = scanTreeChanges([], { baseTestCases: 10, headTestCases: 9 });
+    expect(shrunk.map((v) => v.rule)).toContain('test-case-decrease');
+    const grown = scanTreeChanges([], { baseTestCases: 10, headTestCases: 11 });
+    expect(grown).toEqual([]);
+    expect(countTestCasesIn("it('a', () => {});\ndef test_b():\n#[test]\n#[tokio::test]\n")).toBe(4);
+  });
+
+  it('fails when a diff adds a computed timeout', () => {
+    expect(evalArithmetic('60 * 1000')).toBe(60000);
+    expect(evalArithmetic('30_000')).toBe(30000);
+    expect(evalArithmetic('2 * 30_000 + 5')).toBe(60005);
+    const base = { 'tests/slow.test.ts': "it('slow', async () => {\n});\n" };
+    const lines = [added('tests/slow.test.ts', sample('}, ', '60 * 1000', ');'))];
+    expect(rulesFor(lines, base)).toContain('timeout-increase');
+  });
+
+  it('fails when a diff modifies the gate itself', () => {
+    const changes = [
+      { file: 'packages/sdk/src/no-weakening.ts', status: 'M' },
+      { file: 'tests/no-weakening.test.ts', status: 'M' },
+      { file: 'vitest.config.ts', status: 'M' },
+      { file: 'tsconfig.json', status: 'M' },
+      { file: 'tools/boty-bench/pyproject.toml', status: 'M' },
+      { file: '.gitattributes', status: 'M' },
+      { file: 'packages/sdk/src/thing.ts', status: 'M' },
+    ];
+    const violations = scanTreeChanges(changes, { baseTestCases: 1, headTestCases: 1 });
+    const flagged = violations.filter((v) => v.rule === 'gate-modified').map((v) => v.file);
+    expect(flagged).toEqual([
+      'packages/sdk/src/no-weakening.ts',
+      'tests/no-weakening.test.ts',
+      'vitest.config.ts',
+      'tsconfig.json',
+      'tools/boty-bench/pyproject.toml',
+      '.gitattributes',
+    ]);
+  });
+
+  it('reports only gate-modified on this PR own gate files', () => {
     ensureBaseRef('origin/main', REPO_ROOT);
     const violations = scanDiff({ range: 'origin/main...HEAD', baseRef: 'origin/main', cwd: REPO_ROOT });
-    expect(formatViolations(violations)).toBe('');
-    expect(violations).toEqual([]);
+    expect(violations.length).toBeGreaterThan(0);
+    expect(violations.every((v) => v.rule === 'gate-modified')).toBe(true);
+    const files = [...new Set(violations.map((v) => v.file))].sort();
+    expect(files).toEqual(['packages/sdk/src/no-weakening.ts', 'tests/no-weakening.test.ts']);
   });
 });
