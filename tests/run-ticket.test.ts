@@ -10,9 +10,10 @@ import {
   runTicket,
   shouldExitNonZero,
 } from '../packages/cli/src/run-ticket.js';
-import { defaultTicketDag } from '../packages/sdk/src/ticket-runner.js';
+import { defaultTicketDag, readBotyExecutionMode } from '../packages/sdk/src/ticket-runner.js';
 import { REQUIRED_CI_CHECKS } from '../packages/sdk/src/verify-gate.js';
-import type { TicketRunResult } from '../packages/sdk/src/ticket-runner.js';
+import type { CheckGateOutcome } from '../packages/sdk/src/verify-gate.js';
+import type { TicketDagDeps, TicketRunResult } from '../packages/sdk/src/ticket-runner.js';
 import { RealNotionClient } from '../packages/sdk/src/notion-client.js';
 import type { NotionClient, NotionTicket, NotionUpdateRequest } from '../packages/sdk/src/notion-client.js';
 import { promises as fs } from 'fs';
@@ -40,6 +41,15 @@ class MemoryRuns implements RunStore {
     const existing = this.runs.get(runId);
     this.runs.set(runId, { ...existing, ...data } as RunSummaryDoc);
     return Promise.resolve();
+  }
+}
+
+/** RunStore that records EVERY upsert so tests can assert `passed` was never written. */
+class RecordingRuns extends MemoryRuns {
+  readonly writes: Array<Partial<RunSummaryDoc>> = [];
+  override upsertRun(runId: string, data: Partial<RunSummaryDoc>): Promise<void> {
+    this.writes.push(data);
+    return super.upsertRun(runId, data);
   }
 }
 
@@ -161,8 +171,13 @@ describe('productionDeps Firestore/GCS wiring', () => {
     const originalEnv = process.env;
     process.env = {
       ...originalEnv,
+      // gke mode: the pod runs remotely, so no implicit local CI commands run
+      // against the temp repoPath; the mandatory GitHub CI gate is injected.
+      BOTY_EXECUTION_MODE: 'gke',
       HF_API_KEY: 'test-hf',
       ANTHROPIC_API_KEY: 'test-anthropic',
+      // No Notion in tests: productionDeps must not hit the real API.
+      NOTION_TOKEN: '',
     };
 
     const runs = new MemoryRuns();
@@ -203,8 +218,20 @@ describe('productionDeps Firestore/GCS wiring', () => {
       }
 
       const result = await runTicket('ticket-wire', deps, {
-        createVerifyLocal: () => (): Promise<{ passed: boolean; results: []; failures: [] }> =>
-          Promise.resolve({ passed: true, results: [], failures: [] }),
+        // Injected GitHub CI gate stands in for the real PR + check-runs flow
+        // (no live API calls); it must be green before `passed` is written.
+        createVerifyCi: () => (): Promise<CheckGateOutcome> =>
+          Promise.resolve({
+            passed: true,
+            headSha: HEAD_SHA,
+            codeReview: {
+              status: 'completed',
+              conclusion: 'success',
+              reviewPosted: false,
+              findings: [],
+              note: 'no review was posted',
+            },
+          }),
       });
       expect(result).toEqual({ started: true, ticketId: 'ticket-wire', success: true });
       expect(runs.runs.get('ticket-wire')?.status).toBe('passed');
@@ -229,7 +256,7 @@ describe('productionDeps Firestore/GCS wiring', () => {
     }));
 
     const originalEnv = process.env;
-    process.env = { ...originalEnv, HF_API_KEY: 'k', ANTHROPIC_API_KEY: 'k' };
+    process.env = { ...originalEnv, HF_API_KEY: 'k', ANTHROPIC_API_KEY: 'k', NOTION_TOKEN: '' };
     try {
       await productionDeps('ticket-mock', {
         createRunPersistence: createPersistence,
@@ -251,9 +278,13 @@ describe('productionDeps Firestore/GCS wiring', () => {
     const originalEnv = process.env;
     process.env = {
       ...originalEnv,
+      BOTY_EXECUTION_MODE: 'gke',
       GITHUB_TOKEN: 'ghp_fake_token',
       BOARD_PATH: join(testDir, 'board.jsonl'),
       REPO_PATH: testDir,
+      // Fast CI-gate polling for the end-to-end test (no real 30s waits).
+      BOTY_CI_POLL_INTERVAL_MS: '1',
+      BOTY_CI_TIMEOUT_MS: '10',
     };
 
     const ticket: NotionTicket = {
@@ -279,9 +310,12 @@ describe('productionDeps Firestore/GCS wiring', () => {
     };
 
     let capturedContext: { repo: string; branch: string; baseBranch: string } | undefined;
+    const checkedShas: string[] = [];
     const githubFetch = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const method = init?.method ?? 'GET';
+      const checkMatch = /\/commits\/([^/]+)\/check-runs/.exec(url);
+      if (checkMatch?.[1]) checkedShas.push(checkMatch[1]);
       if (method === 'GET' && url.includes('/compare/main...boty/ticket-notion-page-123')) {
         return Promise.resolve(new Response(JSON.stringify({ ahead_by: 1 }), { status: 200 }));
       }
@@ -317,6 +351,12 @@ describe('productionDeps Firestore/GCS wiring', () => {
       if (method === 'GET' && (url.includes('/pulls/77/comments') || url.includes('/issues/77/comments'))) {
         return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
       }
+      if (method === 'GET' && url.includes('/pulls/77')) {
+        // Fresh head SHA re-fetch after the builder finished (never stale).
+        return Promise.resolve(
+          new Response(JSON.stringify({ head: { sha: HEAD_SHA } }), { status: 200 }),
+        );
+      }
       return Promise.resolve(new Response('not found', { status: 404 }));
     });
 
@@ -345,8 +385,6 @@ describe('productionDeps Firestore/GCS wiring', () => {
         },
         createNotionClient: () => notionClient,
         fetchFn: githubFetch,
-        createVerifyLocal: () => (): Promise<{ passed: boolean; results: []; failures: [] }> =>
-          Promise.resolve({ passed: true, results: [], failures: [] }),
       });
 
       expect(result).toEqual({
@@ -360,6 +398,9 @@ describe('productionDeps Firestore/GCS wiring', () => {
         branch: 'boty/ticket-notion-page-123',
         baseBranch: 'main',
       });
+      // The mandatory GitHub CI gate ran against the PR head SHA.
+      expect(checkedShas.length).toBeGreaterThan(0);
+      expect(checkedShas.every(sha => sha === HEAD_SHA)).toBe(true);
       expect(runs.runs.get('notion-page-123')?.title).toBe('Add /ping helper');
       expect(runs.runs.get('notion-page-123')?.repo).toBe('iker592/factory');
       expect(updates).toEqual([
@@ -404,6 +445,272 @@ describe('productionDeps Firestore/GCS wiring', () => {
       expect(ticket?.repo).toBe('iker592/factory');
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('fail-closed verification (PR #26 findings)', () => {
+  function checkRunsFor(headSha: string, failingCheck?: string): unknown[] {
+    return REQUIRED_CI_CHECKS.map((name, index) => ({
+      id: 1000 + index,
+      name,
+      status: 'completed',
+      conclusion: name === failingCheck ? 'failure' : 'success',
+      app: { slug: 'github-actions' },
+      check_suite: { id: 100 },
+      started_at: '2026-12-22T00:00:00Z',
+      completed_at: '2026-12-22T00:05:00Z',
+    })).map(run => ({ ...run, commit_sha: headSha }));
+  }
+
+  /** Shared GitHub API mock: compare -> list PRs -> create/reuse PR -> fresh head SHA -> check-runs. */
+  function makeGithubFetch(options: {
+    prNumber: number;
+    prHeadSha: string;
+    freshHeadSha: string;
+    failingCheck?: string;
+    existingOpenPr?: boolean;
+  }): typeof fetch {
+    return ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/compare/main...boty/ticket-')) {
+        return Promise.resolve(new Response(JSON.stringify({ ahead_by: 1 }), { status: 200 }));
+      }
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify(
+              options.existingOpenPr
+                ? [
+                    {
+                      html_url: `https://github.com/iker592/factory/pull/${options.prNumber}`,
+                      number: options.prNumber,
+                      head: { sha: options.prHeadSha },
+                    },
+                  ]
+                : [],
+            ),
+            { status: 200 },
+          ),
+        );
+      }
+      if (method === 'POST' && url === 'https://api.github.com/repos/iker592/factory/pulls') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              html_url: `https://github.com/iker592/factory/pull/${options.prNumber}`,
+              number: options.prNumber,
+              head: { sha: options.prHeadSha },
+            }),
+            { status: 201 },
+          ),
+        );
+      }
+      if (method === 'GET' && url.includes(`/pulls/${options.prNumber}`)) {
+        // The gate ALWAYS re-fetches the FRESH head SHA after the builder ran.
+        return Promise.resolve(
+          new Response(JSON.stringify({ head: { sha: options.freshHeadSha } }), { status: 200 }),
+        );
+      }
+      if (method === 'GET' && url.includes(`/commits/${options.freshHeadSha}/check-runs`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ check_runs: checkRunsFor(options.freshHeadSha, options.failingCheck) }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (method === 'GET' && (url.includes(`/pulls/${options.prNumber}/comments`) || url.includes(`/issues/${options.prNumber}/comments`))) {
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+      }
+      return Promise.resolve(new Response('not found', { status: 404 }));
+    });
+  }
+
+  async function makeDeps(
+    ticketId: string,
+    runs: RecordingRuns,
+    events: MemoryEvents,
+    transcripts: MemoryTranscripts,
+  ): Promise<TicketDagDeps> {
+    // Force 'gke' execution mode for these end-to-end gate tests: the GitHub CI
+    // gate is the mandatory check, and local verification must NEVER run real
+    // CI commands against the fake /tmp repo paths (it would fail closed with
+    // ci_failed before the CI gate is ever reached).
+    process.env['BOTY_EXECUTION_MODE'] = 'gke';
+    // No Notion in these tests: productionDeps must not hit the real API.
+    delete process.env['NOTION_TOKEN'];
+    if (readBotyExecutionMode() !== 'gke') {
+      throw new Error('test setup failed: BOTY_EXECUTION_MODE did not take effect');
+    }
+    return productionDeps(ticketId, {
+      createRunPersistence: () => Promise.resolve({ eventSink: events, runStore: runs }),
+      createTranscriptStore: () => Promise.resolve(transcripts),
+      createGuard: () =>
+        Promise.resolve({
+          guard: new HfSpendGuard(new DocumentSpendLedger(new MemorySpendDb()), { capUsd: 50, events }),
+          nextCall: { model: QWEN, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0 },
+        }),
+      createRoleRuntimes: () =>
+        new Map([
+          ['builder', new OkRuntime()],
+          ['verifier', new OkRuntime()],
+          ['reviewer', new OkRuntime()],
+        ]),
+    });
+  }
+
+  it('PR #24 regression: a red test-python check on the final head SHA NEVER records passed', async () => {
+    const originalEnv = process.env;
+    process.env = {
+      ...originalEnv,
+      BOTY_EXECUTION_MODE: 'gke',
+      GITHUB_TOKEN: 'ghp_fake_token',
+      BOARD_PATH: '/tmp/fail-closed-board.jsonl',
+      REPO_PATH: '/tmp/fail-closed-repo',
+      // Fast CI-gate polling for the end-to-end test (no real 30s waits).
+      BOTY_CI_POLL_INTERVAL_MS: '1',
+      BOTY_CI_TIMEOUT_MS: '10',
+    };
+    const runs = new RecordingRuns();
+    const events = new MemoryEvents();
+    const transcripts = new MemoryTranscripts();
+    try {
+      const deps = await makeDeps('ticket-fail-closed', runs, events, transcripts);
+      // Fresh ticket: no existing PR before the DAG runs; ensureGitHubPullRequest
+      // creates one whose final head SHA has a RED test-python check.
+      const result = await runTicket('ticket-fail-closed', deps, {
+        fetchFn: makeGithubFetch({
+          prNumber: 77,
+          prHeadSha: 'finalsha000',
+          freshHeadSha: 'finalsha000',
+          failingCheck: 'test-python',
+        }),
+      });
+      expect(result.started).toBe(true);
+      if (result.started) {
+        expect(result.success).toBe(false);
+      }
+      // runStore NEVER received status 'passed' in ANY write.
+      expect(runs.writes.some(write => write.status === 'passed')).toBe(false);
+      expect(runs.runs.get('ticket-fail-closed')?.status).toBe('failed');
+    } finally {
+      process.env = originalEnv;
+    }
+  });
+
+  it('missing GITHUB_TOKEN fails closed: success is false and status is failed, never passed', async () => {
+    const originalEnv = process.env;
+    delete process.env['GITHUB_TOKEN'];
+    process.env = {
+      ...process.env,
+      BOTY_EXECUTION_MODE: 'gke',
+      BOARD_PATH: '/tmp/fail-closed-board.jsonl',
+      REPO_PATH: '/tmp/fail-closed-repo',
+    };
+    const runs = new RecordingRuns();
+    const events = new MemoryEvents();
+    const transcripts = new MemoryTranscripts();
+    try {
+      const deps = await makeDeps('ticket-no-token', runs, events, transcripts);
+      // No custom verifyCi override: the production fail-closed gate runs.
+      const result = await runTicket('ticket-no-token', deps);
+      expect(result.started).toBe(true);
+      if (result.started) {
+        expect(result.success).toBe(false);
+      }
+      expect(runs.writes.some(write => write.status === 'passed')).toBe(false);
+      expect(runs.runs.get('ticket-no-token')?.status).toBe('failed');
+    } finally {
+      process.env = originalEnv;
+    }
+  });
+
+  it('stale pre-build SHA is never checked: the gate verifies the NEW head SHA and fails closed', async () => {
+    const originalEnv = process.env;
+    process.env = {
+      ...originalEnv,
+      BOTY_EXECUTION_MODE: 'gke',
+      GITHUB_TOKEN: 'ghp_fake_token',
+      BOARD_PATH: '/tmp/fail-closed-board.jsonl',
+      REPO_PATH: '/tmp/fail-closed-repo',
+      // Fast CI-gate polling for the end-to-end test (no real 30s waits).
+      BOTY_CI_POLL_INTERVAL_MS: '1',
+      BOTY_CI_TIMEOUT_MS: '10',
+    };
+    const runs = new RecordingRuns();
+    const events = new MemoryEvents();
+    const transcripts = new MemoryTranscripts();
+    const staleSha = 'stale0000prebuild';
+    const freshSha = 'fresh0000postbuild';
+    const checkedShas: string[] = [];
+    const githubFetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const match = /\/commits\/([^/]+)\/check-runs/.exec(url);
+      if (match?.[1]) checkedShas.push(match[1]);
+      return makeGithubFetch({
+        prNumber: 88,
+        prHeadSha: staleSha,
+        freshHeadSha: freshSha,
+        failingCheck: 'test-python',
+        existingOpenPr: true,
+      })(input, init);
+    }) as typeof fetch;
+    try {
+      const deps = await makeDeps('ticket-stale-sha', runs, events, transcripts);
+      // A PR already exists with an OLDER pre-build SHA where all six checks
+      // were green; after the builder runs, GET /pulls/{number} returns a NEW
+      // head SHA whose test-python check is red.
+      const result = await runTicket('ticket-stale-sha', deps, { fetchFn: githubFetch });
+      // The gate must check the NEW head SHA, never the stale pre-build one.
+      expect(checkedShas.length).toBeGreaterThan(0);
+      expect(checkedShas.every(sha => sha === freshSha)).toBe(true);
+      expect(checkedShas).not.toContain(staleSha);
+      expect(result.started).toBe(true);
+      if (result.started) {
+        expect(result.success).toBe(false);
+      }
+      expect(runs.writes.some(write => write.status === 'passed')).toBe(false);
+      expect(runs.runs.get('ticket-stale-sha')?.status).toBe('failed');
+    } finally {
+      process.env = originalEnv;
+    }
+  });
+
+  it('green CI gate on the fresh head SHA still records passed (control case)', async () => {
+    const originalEnv = process.env;
+    process.env = {
+      ...originalEnv,
+      BOTY_EXECUTION_MODE: 'gke',
+      GITHUB_TOKEN: 'ghp_fake_token',
+      BOARD_PATH: '/tmp/fail-closed-board.jsonl',
+      REPO_PATH: '/tmp/fail-closed-repo',
+      // Fast CI-gate polling for the end-to-end test (no real 30s waits).
+      BOTY_CI_POLL_INTERVAL_MS: '1',
+      BOTY_CI_TIMEOUT_MS: '10',
+    };
+    const runs = new RecordingRuns();
+    const events = new MemoryEvents();
+    const transcripts = new MemoryTranscripts();
+    try {
+      const deps = await makeDeps('ticket-green-e2e', runs, events, transcripts);
+      const result = await runTicket('ticket-green-e2e', deps, {
+        fetchFn: makeGithubFetch({
+          prNumber: 99,
+          prHeadSha: 'greensha000',
+          freshHeadSha: 'greensha000',
+        }),
+      });
+      expect(result).toEqual({
+        started: true,
+        ticketId: 'ticket-green-e2e',
+        success: true,
+        prUrl: 'https://github.com/iker592/factory/pull/99',
+      });
+      expect(runs.runs.get('ticket-green-e2e')?.status).toBe('passed');
+    } finally {
+      process.env = originalEnv;
     }
   });
 });

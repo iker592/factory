@@ -149,7 +149,12 @@ export interface TicketDagDeps {
   /** When set, runs/{runId} is upserted at start and finish. */
   runStore?: RunStore;
   /** Optional GitHub CI gate hook (check runs on the PR's exact head SHA). */
-  verifyCi?: (ticketId: string) => Promise<CheckGateOutcome>;
+  verifyCi?: (
+    ticketId: string,
+    onPrUrl?: (prUrl: string) => void,
+  ) => Promise<CheckGateOutcome>;
+  /** Called when the GitHub CI gate opened/reused a PR, so runTicket can surface prUrl. */
+  onPrUrl?: (prUrl: string) => void;
   /** Max repair attempts when local verification or CI checks fail (default 2). */
   maxRepairAttempts?: number;
   /** Injectable local CI verifier (runs the real CI commands when provided). */
@@ -234,8 +239,13 @@ export function applyRepairFeedback(dag: DagSpec, feedback: RepairFeedback): Dag
 }
 
 function localFailureSummary(result: LocalVerifyResult): string {
+  // Preserve BOTH stdout and stderr: mypy writes its type errors to stdout,
+  // so dropping stdout whenever stderr is non-empty would hide real failures.
   return result.failures
-    .map(failure => `$ ${failure.command} (exit ${failure.exitCode})\n${failure.stderr || failure.stdout}`)
+    .map(failure => {
+      const output = [failure.stdout, failure.stderr].filter(Boolean).join('\n');
+      return `$ ${failure.command} (exit ${failure.exitCode})\n${output}`;
+    })
     .join('\n\n')
     .slice(0, 8000);
 }
@@ -295,6 +305,7 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
 
   const maxRepairAttempts = deps.maxRepairAttempts ?? 2;
   let currentDag = deps.dag;
+  let gatePrUrl: string | undefined;
 
   try {
   for (let repairAttempt = 0; ; repairAttempt += 1) {
@@ -340,7 +351,10 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
 
     // GitHub CI check gate on the PR's exact head SHA (when wired in).
     if (deps.verifyCi) {
-      const gate = await deps.verifyCi(ticketId);
+      const gate = await deps.verifyCi(ticketId, prUrl => {
+        gatePrUrl = prUrl;
+        deps.onPrUrl?.(prUrl);
+      });
       if (!gate.passed) {
         if (gate.stoppedReason === 'ci_timeout') {
           await finalizeRun(deps.runStore, ticketId, 'failed');
@@ -365,8 +379,12 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
       }
     }
 
+    // Both gates are green here: local verification (when configured) AND
+    // verifyCi (when wired). This is the ONLY place `passed` is ever written,
+    // so runStore sees 'running' -> 'failed' on any CI failure/timeout/budget
+    // stop and NEVER 'passed' before GitHub CI is green.
     await finalizeRun(deps.runStore, ticketId, 'passed');
-    return { started: true, ticketId, success: true };
+    return { started: true, ticketId, success: true, ...(gatePrUrl !== undefined ? { prUrl: gatePrUrl } : {}) };
   }
   } finally {
     await deps.guard.releaseCall(`admit:${ticketId}`);

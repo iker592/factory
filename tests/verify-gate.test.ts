@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import path from 'path';
+import { promises as fs } from 'fs';
+import os from 'os';
 import {
   REQUIRED_CI_CHECKS,
   assertRequiredChecksInWorkflows,
@@ -10,6 +12,7 @@ import {
   isRunPassed,
   judgeCheckRuns,
   resolvePullRequestHeadSha,
+  runCiCommand,
   runLocalVerification,
   waitForCiChecks,
   type CheckRunLike,
@@ -22,8 +25,12 @@ import {
   buildRepairTask,
   runTicketDag,
 } from '../packages/sdk/src/ticket-runner.js';
-import { HfSpendGuard } from '../packages/sdk/src/hf-spend.js';
-import { DocumentSpendLedger, MemorySpendDb } from '../packages/sdk/src/spend-ledger.js';
+import { HfSpendGuard, utcMonthId } from '../packages/sdk/src/hf-spend.js';
+import {
+  DocumentSpendLedger,
+  MemorySpendDb,
+  spendMonthPath,
+} from '../packages/sdk/src/spend-ledger.js';
 import type { DagSpec } from '../packages/sdk/src/dag-types.js';
 import type { RunStore, RunSummaryDoc } from '../packages/sdk/src/storage-gcp.js';
 import type {
@@ -38,6 +45,7 @@ const HEAD_SHA = 'abc123def456';
 
 class OkRuntime implements Runtime {
   readonly calls: string[] = [];
+  readonly prompts: string[] = [];
 
   getName(): string {
     return 'fake';
@@ -47,8 +55,12 @@ class OkRuntime implements Runtime {
     return QWEN;
   }
 
-  complete(_request: CompletionRequest): Promise<CompletionResponse> {
+  complete(request: CompletionRequest): Promise<CompletionResponse> {
     this.calls.push('complete');
+    const last = request.messages.at(-1);
+    if (last !== undefined && typeof last.content === 'string') {
+      this.prompts.push(last.content);
+    }
     return Promise.resolve({
       content: 'success',
       usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
@@ -519,23 +531,61 @@ describe('repair loop with retry limit and spend cap', () => {
     expect(dagRuns).toBe(3);
   });
 
-  it('stops cleanly with budget_exceeded when hfSpend refuses a repair attempt', async () => {
-    const ledger = new DocumentSpendLedger(new MemorySpendDb());
-    const guard = new HfSpendGuard(ledger, { capUsd: 0.0000001 });
-    const result = await runTicketDag('ticket-budget', {
+  it('refuses the repair attempt with budget_exceeded AFTER the DAG ran and verification failed (never passed)', async () => {
+    // The initial DAG run completes fully (builder runs once), local
+    // verification FAILS, and only THEN the repair attempt is refused by
+    // HfSpendGuard because month-to-date + estimate would pass the cap.
+    const db = new MemorySpendDb();
+    const ledger = new DocumentSpendLedger(db);
+    const month = utcMonthId(new Date());
+    // Pre-load the month total so the repair decision (decide()) sees a cap
+    // breach while admission still fits under the cap.
+    await db.transaction(tx => {
+      tx.set(spendMonthPath(month), { totalUsd: 49, updatedAt: new Date().toISOString() });
+      return Promise.resolve();
+    });
+    const guard = new HfSpendGuard(ledger, { capUsd: 50 });
+    const runtime = new OkRuntime();
+    const runs = new MemoryRuns();
+    let verifierCalls = 0;
+    const result = await runTicketDag('ticket-budget-repair', {
       guard,
-      nextCall: { model: QWEN, inputTokens: 1_000_000, outputTokens: 1_000_000, cachedInputTokens: 0 },
+      nextCall: { model: QWEN, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0 },
       dag: makeDag(),
-      roleRuntimes: new Map([['builder', new OkRuntime()]]),
+      roleRuntimes: new Map([['builder', runtime]]),
       repoPath: '/tmp/nonexistent-repo-for-tests',
       boardPath: '/tmp/nonexistent-board.jsonl',
+      runStore: runs,
       maxRepairAttempts: 2,
-      verifyLocal: failingLocal('mypy (training)'),
+      verifyLocal: async (): Promise<LocalVerifyResult> => {
+        verifierCalls += 1;
+        // The initial DAG run has completed and local verification just
+        // failed: push month-to-date to the cap so the repair decision
+        // (guard.decide) is refused with budget_exceeded BEFORE any re-run.
+        await db.transaction(tx => {
+          tx.set(spendMonthPath(month), { totalUsd: 50, updatedAt: new Date().toISOString() });
+          return Promise.resolve();
+        });
+        return Promise.resolve({
+          passed: false,
+          results: [],
+          failures: [{ command: 'mypy (training)', exitCode: 1, stdout: '', stderr: 'error output here' }],
+        });
+      },
     });
-    expect(result.started).toBe(false);
-    if (!result.started) {
-      expect(result.reason).toBe('budget_exceeded');
+    // Builder ran exactly once: the repair was blocked BEFORE any re-run.
+    expect(runtime.calls.length).toBe(1);
+    // Verifier ran once and failed; no repair feedback loop iteration happened.
+    expect(verifierCalls).toBe(1);
+    expect(result.started).toBe(true);
+    if (result.started) {
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.stoppedReason).toBe('budget_exceeded');
+      }
     }
+    // runStore NEVER saw 'passed': final status is 'failed'.
+    expect(runs.runs.get('ticket-budget-repair')?.status).toBe('failed');
   });
 
   it('finalizes failed with ci_timeout when the CI gate times out (no repairs)', async () => {
@@ -592,5 +642,100 @@ describe('repair loop with retry limit and spend cap', () => {
     });
     expect(result).toEqual({ started: true, ticketId: 'ticket-green', success: true });
     expect(runs.runs.get('ticket-green')?.status).toBe('passed');
+  });
+});
+
+describe('local CI command semantics (negated greps, missing tools, stdout+stderr)', () => {
+  function makeDag(): DagSpec {
+    return {
+      nodes: [
+        { id: 'builder', role: 'builder', task: 'Build it', fileScope: ['.'], inputs: [], budget: { maxAttempts: 1, timeoutMs: 5000 } },
+      ],
+      edges: [],
+      maxParallelism: 1,
+      totalBudgetCap: 1,
+    };
+  }
+  it('check-no-vercel / check-imports negated grep exits 0 on clean code and non-zero on a forbidden import', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ci-grep-'));
+    try {
+      // Clean code: no forbidden imports anywhere -> every grep check exits 0.
+      // The workflow greps search packages/ apps/ docker/, so all three must
+      // exist in the temp repo (a missing directory makes grep exit 2).
+      await fs.mkdir(path.join(repoDir, 'packages', 'app'), { recursive: true });
+      await fs.mkdir(path.join(repoDir, 'apps'), { recursive: true });
+      await fs.mkdir(path.join(repoDir, 'docker'), { recursive: true });
+      await fs.writeFile(
+        path.join(repoDir, 'packages', 'app', 'index.ts'),
+        "import { z } from 'zod';\nexport const ok = z.string();\n",
+      );
+      const cleanCommands = ciCommands().filter(command =>
+        command.name.includes('check-no-vercel') || command.name.includes('check-imports'),
+      );
+      expect(cleanCommands.length).toBeGreaterThan(0);
+      for (const command of cleanCommands) {
+        const result = await runCiCommand(command, repoDir);
+        expect(result.exitCode, `${command.name} must exit 0 on clean code`).toBe(0);
+      }
+
+      // Forbidden import present -> the negated grep MUST exit non-zero.
+      const scopeChar = String.fromCharCode(64); // '@'
+      const forbidden = `import { x } from '${scopeChar}vercel/x';\n`;
+      await fs.writeFile(path.join(repoDir, 'packages', 'app', 'bad.ts'), forbidden);
+      let sawFailure = false;
+      for (const command of cleanCommands) {
+        const result = await runCiCommand(command, repoDir);
+        if (result.exitCode !== 0) sawFailure = true;
+      }
+      expect(sawFailure).toBe(true);
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('a missing tool (ENOENT / exit 127) counts as passed: false, never skipped', async () => {
+    const result = await runCiCommand({ name: 'definitely-missing-tool', argv: ['definitely-missing-tool-xyz', '--version'] }, '/tmp');
+    expect(result.exitCode).toBe(127);
+    expect(result.stderr).toContain('missing tool');
+
+    const verification = await runLocalVerification({
+      repoPath: '/tmp',
+      run: cmd =>
+        Promise.resolve({
+          command: cmd.name,
+          exitCode: cmd.argv[0] === 'pytest' ? 127 : 0,
+          stdout: '',
+          stderr: cmd.argv[0] === 'pytest' ? 'pytest: command not found' : '',
+        }),
+    });
+    expect(verification.passed).toBe(false);
+    expect(verification.failures.map(failure => failure.command)).toEqual(['pytest (training)']);
+  });
+
+  it('mypy-style failures keep BOTH stdout and stderr in the repair feedback', async () => {
+    const runtime = new OkRuntime();
+    const stdoutText = 'src/training/model.py:42: error: Incompatible types in assignment';
+    const stderrText = 'Found 1 error (with exit status 1).';
+    await runTicketDag('ticket-stdout-feedback', {
+      guard: new HfSpendGuard(new DocumentSpendLedger(new MemorySpendDb()), { capUsd: 50 }),
+      nextCall: { model: QWEN, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0 },
+      dag: makeDag(),
+      roleRuntimes: new Map([['builder', runtime]]),
+      repoPath: '/tmp/nonexistent-repo-for-tests',
+      boardPath: '/tmp/nonexistent-board.jsonl',
+      maxRepairAttempts: 1,
+      verifyLocal: (): Promise<LocalVerifyResult> =>
+        Promise.resolve({
+          passed: false,
+          results: [],
+          failures: [{ command: 'mypy (training)', exitCode: 1, stdout: stdoutText, stderr: stderrText }],
+        }),
+    });
+    // The builder ran twice: initial attempt + one repair with feedback.
+    expect(runtime.calls.length).toBe(2);
+    // Both streams must reach the builder's repair prompt.
+    const repairPrompt = runtime.prompts.at(-1) ?? '';
+    expect(repairPrompt).toContain(stdoutText);
+    expect(repairPrompt).toContain(stderrText);
   });
 });

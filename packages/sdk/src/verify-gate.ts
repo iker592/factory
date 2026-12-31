@@ -9,6 +9,16 @@
  * - evaluateCheckRuns groups duplicate check names by trigger (check_suite.id),
  *   keeps only github-actions runs, and requires every trigger's latest run to
  *   be completed with conclusion 'success'.
+ *
+ * Missing tools NEVER count as passed: if a local CI tool (pytest, mypy, ruff,
+ * cargo, npm, ...) is missing (ENOENT spawn error or exit code 127), the
+ * command result carries a non-zero exit code and fails verification.
+ *
+ * GKE pod mode note: Dockerfile.boty-kernel is slim and does NOT bundle
+ * Rust/pytest/mypy/ruff, so in GKE pods several local CI commands will report
+ * missing tools. That is intentional: the factory's run-ticket flow relies on
+ * the mandatory GitHub CI gate (`verifyCi` over all 6 REQUIRED_CI_CHECKS) in
+ * that mode, so missing pod tools can never cause a false `passed`.
  */
 
 import { spawn } from 'child_process';
@@ -40,6 +50,10 @@ export interface CiCommand {
 /**
  * The real CI commands from .github/workflows/ci.yml and
  * .github/workflows/check-no-vercel.yml. Judged strictly by exit codes.
+ *
+ * NOTE: `build-docker` (the docker build job in ci.yml) is verified ONLY in
+ * GitHub Actions CI via REQUIRED_CI_CHECKS — local/pod environments do not
+ * have a Docker daemon, so it is intentionally absent from this list.
  */
 export function ciCommands(): CiCommand[] {
   return [
@@ -61,6 +75,7 @@ export function ciCommands(): CiCommand[] {
     { name: 'cargo fmt --check', argv: ['cargo', 'fmt', '--check'] },
     { name: 'cargo clippy', argv: ['cargo', 'clippy', '--all-targets', '--', '-D', 'warnings'] },
     { name: 'cargo test', argv: ['cargo', 'test', '--all'] },
+    { name: 'cargo build --release', argv: ['cargo', 'build', '--release'] },
     // No-Vercel/Neon import checks (ci.yml -> check-no-vercel, check-no-vercel.yml -> check-imports)
     { name: 'check-no-vercel imports', argv: ['bash', '-c', NO_VERCEL_GREP_SCRIPT] },
     { name: 'check-imports vercel', argv: ['bash', '-c', VERCEL_GREP_SCRIPT] },
@@ -69,8 +84,11 @@ export function ciCommands(): CiCommand[] {
   ];
 }
 
+// Double-quoted so the generated bash command is byte-for-byte identical to
+// the workflow steps in .github/workflows/ci.yml and
+// .github/workflows/check-no-vercel.yml (which use --include="*.ts").
 const TS_INCLUDES =
-  "--include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx'";
+  '--include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx"';
 const EXCLUDES = '--exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.next';
 
 // Package-name fragments are assembled at runtime so this file never contains
@@ -82,24 +100,43 @@ const PKG_VERCEL = 'vercel';
 const PKG_NEON_DATABASE = 'neon' + 'database';
 const PKG_NEON = 'neon';
 
-const NO_VERCEL_GREP_SCRIPT = [
-  `grep -r "from ['\\"]${SCOPE}${PKG_VERCEL}\\|require(['\\"]${SCOPE}${PKG_VERCEL}\\|import.*${SCOPE}${PKG_VERCEL}\\|from ['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|require(['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|from ['\\"]${SCOPE}${PKG_NEON}\\|require(['\\"]${SCOPE}${PKG_NEON}" \\`,
-  `${TS_INCLUDES} ${EXCLUDES} packages/ apps/ docker/ 2>/dev/null`,
-].join('\n');
+/** Wrap a raw grep pipeline in the workflow's negation pattern:
+ *  `if <grep>; then echo "Found ..."; exit 1; fi` — clean code exits 0.
+ *  grep exits 1 when NO matches are found (clean code) and 0 when forbidden
+ *  imports ARE found, so the result MUST be negated exactly like
+ *  .github/workflows/ci.yml and .github/workflows/check-no-vercel.yml. */
+function negateGrep(grepPipeline: string, message: string): string {
+  return [`if ${grepPipeline}; then`, `  echo "${message}"`, '  exit 1', 'fi'].join('\n');
+}
 
-const VERCEL_GREP_SCRIPT = [
-  `grep -r "from ['\\"]${SCOPE}${PKG_VERCEL}\\|require(['\\"]${SCOPE}${PKG_VERCEL}\\|import.*${SCOPE}${PKG_VERCEL}" \\`,
-  `${TS_INCLUDES} ${EXCLUDES} packages/ apps/ docker/ 2>/dev/null`,
-].join('\n');
+const NO_VERCEL_GREP_SCRIPT = negateGrep(
+  [
+    `grep -r "from ['\\"]${SCOPE}${PKG_VERCEL}\\|require(['\\"]${SCOPE}${PKG_VERCEL}\\|import.*${SCOPE}${PKG_VERCEL}\\|from ['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|require(['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|from ['\\"]${SCOPE}${PKG_NEON}\\|require(['\\"]${SCOPE}${PKG_NEON}" \\`,
+    `${TS_INCLUDES} ${EXCLUDES} packages/ apps/ docker/ 2>/dev/null`,
+  ].join('\n'),
+  'Found Vercel or Neon imports',
+);
 
-const NEON_GREP_SCRIPT = [
-  `grep -r "from ['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|require(['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|import.*${SCOPE}${PKG_NEON_DATABASE}\\|from ['\\"]${SCOPE}${PKG_NEON}\\|require(['\\"]${SCOPE}${PKG_NEON}" \\`,
-  `${TS_INCLUDES} ${EXCLUDES} packages/ apps/ docker/ 2>/dev/null`,
-].join('\n');
+const VERCEL_GREP_SCRIPT = negateGrep(
+  [
+    `grep -r "from ['\\"]${SCOPE}${PKG_VERCEL}\\|require(['\\"]${SCOPE}${PKG_VERCEL}\\|import.*${SCOPE}${PKG_VERCEL}" \\`,
+    `${TS_INCLUDES} ${EXCLUDES} packages/ apps/ docker/ 2>/dev/null`,
+  ].join('\n'),
+  'Found @vercel imports',
+);
 
-const PACKAGE_JSON_GREP_SCRIPT = [
-  `grep -r "@vercel\\|@neondatabase\\|@neon" --include="package.json" --exclude-dir=node_modules packages/ apps/ 2>/dev/null | grep -v "@vercel/analytics" | grep -v "// allowed"`,
-].join('\n');
+const NEON_GREP_SCRIPT = negateGrep(
+  [
+    `grep -r "from ['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|require(['\\"]${SCOPE}${PKG_NEON_DATABASE}\\|import.*${SCOPE}${PKG_NEON_DATABASE}\\|from ['\\"]${SCOPE}${PKG_NEON}\\|require(['\\"]${SCOPE}${PKG_NEON}" \\`,
+    `${TS_INCLUDES} ${EXCLUDES} packages/ apps/ docker/ 2>/dev/null`,
+  ].join('\n'),
+  'Found Neon imports',
+);
+
+const PACKAGE_JSON_GREP_SCRIPT = negateGrep(
+  `grep -r "${SCOPE}${PKG_VERCEL}\\|${SCOPE}${PKG_NEON_DATABASE}\\|${SCOPE}${PKG_NEON}" --include="package.json" --exclude-dir=node_modules packages/ apps/ 2>/dev/null | grep -v "${SCOPE}${PKG_VERCEL}/analytics" | grep -v "// allowed"`,
+  'Found Vercel/Neon in package.json dependencies',
+);
 
 export interface CommandResult {
   command: string;
@@ -120,7 +157,12 @@ export interface LocalVerifyResult {
   failures: CommandResult[];
 }
 
-/** Default runner: spawn the command and judge strictly by its exit code. */
+/** Exit code used when a tool is missing (mirrors shell convention 127). */
+const MISSING_TOOL_EXIT_CODE = 127;
+
+/** Default runner: spawn the command and judge strictly by its exit code.
+ * A missing tool (ENOENT spawn error) ALWAYS yields a non-zero exit code —
+ * it is never skipped or treated as passed. */
 export async function runCiCommand(cmd: CiCommand, cwd: string): Promise<CommandResult> {
   return await new Promise<CommandResult>((resolve, reject) => {
     const child = spawn(cmd.argv[0] ?? '', cmd.argv.slice(1), {
@@ -135,7 +177,18 @@ export async function runCiCommand(cmd: CiCommand, cwd: string): Promise<Command
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
     });
-    child.on('error', reject);
+    child.on('error', err => {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        resolve({
+          command: cmd.name,
+          exitCode: MISSING_TOOL_EXIT_CODE,
+          stdout,
+          stderr: `${stderr}missing tool: ${cmd.argv[0] ?? ''} (${err.message})\n`.trimEnd(),
+        });
+        return;
+      }
+      reject(err);
+    });
     child.on('close', code => {
       resolve({ command: cmd.name, exitCode: code ?? 1, stdout, stderr });
     });
@@ -145,6 +198,7 @@ export async function runCiCommand(cmd: CiCommand, cwd: string): Promise<Command
 /**
  * Run the real CI commands in `repoPath`. A non-zero exit code ALWAYS fails —
  * a mypy failure or any other non-zero command can never be recorded as passed.
+ * A missing tool (exit 127 / ENOENT) also always fails.
  */
 export async function runLocalVerification(options: LocalVerifyOptions): Promise<LocalVerifyResult> {
   const runner = options.run ?? runCiCommand;
