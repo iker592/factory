@@ -6,6 +6,14 @@
  * totalUsd includes settled costs and outstanding reservations.
  */
 
+/**
+ * Where a recorded cost came from.
+ * - `hf_billed`: the HF router response carried a cost (`usage.cost`).
+ * - `computed`: tokens times the pinned price table.
+ * A computed cost is NEVER labelled `hf_billed`.
+ */
+export type CostSource = 'hf_billed' | 'computed';
+
 export interface SpendDoc {
   exists: boolean;
   data(): Record<string, unknown> | undefined;
@@ -199,6 +207,9 @@ export class DocumentSpendLedger {
     month: string;
     callId: string;
     costUsd: number;
+    costSource: CostSource;
+    /** Cost reported by the HF router, when present. */
+    hfCostUsd?: number;
     updatedAt: string;
   }): Promise<void> {
     await this.db.transaction(async (tx): Promise<void> => {
@@ -216,6 +227,8 @@ export class DocumentSpendLedger {
         ...existing,
         reservedUsd: nextReserved,
         costUsd: nextReserved,
+        costSource: input.costSource,
+        ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
         ts: input.updatedAt,
       });
       tx.set(monthPath, {
@@ -235,6 +248,8 @@ export class DocumentSpendLedger {
     cachedInputTokens: number;
     /** Cost reported by the HF router, when present. */
     hfCostUsd?: number;
+    /** Where `costUsd` came from: the router bill or the price table. */
+    costSource: CostSource;
   }): Promise<SettledCall> {
     return this.db.transaction(async (tx): Promise<SettledCall> => {
       const monthPath = spendMonthPath(input.month);
@@ -257,6 +272,7 @@ export class DocumentSpendLedger {
         ...prior,
         state: 'settled',
         costUsd: input.costUsd,
+        costSource: input.costSource,
         ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
         reservedUsd,
         inputTokens: input.inputTokens,

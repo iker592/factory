@@ -362,7 +362,7 @@ impl Kernel {
             };
 
             // Worst-case check BEFORE the call: prompt tokens at the input
-            // price plus max_tokens (default 16_000) at the output price.
+            // price plus max_tokens (default 32_000) at the output price.
             if let Some(cap) = config.max_cost_usd {
                 let prompt_tokens = estimate_prompt_tokens(&messages);
                 let max_tokens = config.resolved_max_tokens();

@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { promises as fs } from 'fs';
+import { promises as fs, existsSync } from 'fs';
+import { createServer } from 'http';
+import type { AddressInfo } from 'net';
+import { spawn, spawnSync } from 'child_process';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { randomBytes } from 'crypto';
@@ -46,19 +49,6 @@ class MemoryEvents implements EventSink {
   read(runId: string, fromSeq = 0): Promise<BoardEvent[]> {
     return Promise.resolve(this.events.filter(e => e.runId === runId && e.seq >= fromSeq));
   }
-}
-
-function twoNodeDag(): DagSpec {
-  const budget = { maxAttempts: 1, timeoutMs: 5_000 };
-  return {
-    nodes: [
-      { id: 'builder', role: 'builder', task: 'Build', fileScope: ['.'], inputs: [], budget },
-      { id: 'verifier', role: 'verifier', task: 'Verify', fileScope: ['.'], inputs: ['builder'], budget },
-    ],
-    edges: [{ from: 'builder', to: 'verifier' }],
-    maxParallelism: 1,
-    totalBudgetCap: 2,
-  };
 }
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -127,74 +117,413 @@ function fakeGkeFetch(
   });
 }
 
+/** Locate (or build) the real `boty-kernel` binary. */
+function findKernelBinary(): string | undefined {
+  const candidates = [
+    join(process.cwd(), 'target', 'release', 'boty-kernel'),
+    join(process.cwd(), 'target', 'debug', 'boty-kernel'),
+  ];
+  const found = candidates.find(candidate => existsSync(candidate));
+  if (found !== undefined) return found;
+  // CI's TypeScript job has no cargo; try once, then let the test skip.
+  spawnSync('cargo', ['build', '-p', 'boty-kernel', '--bin', 'boty-kernel'], {
+    cwd: process.cwd(),
+    stdio: 'ignore',
+    timeout: 600_000,
+  });
+  return candidates.find(candidate => existsSync(candidate));
+}
+
+interface FakeModelServer {
+  url: string;
+  /** Every request body the kernel actually sent. */
+  requests: Array<Record<string, unknown>>;
+  close: () => Promise<void>;
+}
+
+/**
+ * Fake HF router: an HTTP server the real kernel calls. It answers with a bash
+ * tool call and huge token counts (1M input + 100k output on Qwen = $0.096).
+ */
+async function startFakeModelServer(): Promise<FakeModelServer> {
+  const requests: Array<Record<string, unknown>> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf-8');
+      requests.push(JSON.parse(raw.length > 0 ? raw : '{}') as Record<string, unknown>);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const toolCallChunk = {
+        id: 'chatcmpl-tool',
+        object: 'chat.completion.chunk',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              role: 'assistant',
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_1',
+                  type: 'function',
+                  function: { name: 'bash', arguments: JSON.stringify({ command: 'echo hi' }) },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      };
+      const usageChunk = {
+        id: 'chatcmpl-tool',
+        object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        usage: {
+          prompt_tokens: 1_000_000,
+          completion_tokens: 100_000,
+          prompt_tokens_details: { cached_tokens: 0 },
+        },
+      };
+      res.write(`data: ${JSON.stringify(toolCallChunk)}\n\n`);
+      res.write(`data: ${JSON.stringify(usageChunk)}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${address.port}/v1`,
+    requests,
+    close: (): Promise<void> => new Promise<void>(resolve => server.close(() => resolve())),
+  };
+}
+
+/** Run the real `boty-kernel run` binary with the given RunConfig JSON. */
+async function runKernelBinary(
+  binary: string,
+  config: Record<string, unknown>,
+  dir: string,
+): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  // Each pod gets its own session/workdir, like a fresh GKE pod.
+  const podDir = join(dir, randomBytes(4).toString('hex'));
+  const sessionDir = join(podDir, 'session');
+  const workdir = join(podDir, 'work');
+  await fs.mkdir(workdir, { recursive: true });
+  const taskPath = join(podDir, 'task.md');
+  await fs.writeFile(taskPath, 'Do the work', 'utf-8');
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of [
+    'HF_TOKEN',
+    'HF_API_KEY',
+    'OPENAI_API_KEY',
+    'GCP_PROJECT_ID',
+    'BOTY_TRACE_ENABLED',
+    'OTEL_EXPORTER_OTLP_ENDPOINT',
+    'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+  ]) {
+    delete env[key];
+  }
+  return new Promise(resolve => {
+    const child = spawn(
+      binary,
+      [
+        'run',
+        '--session',
+        sessionDir,
+        '--workdir',
+        workdir,
+        '--config',
+        JSON.stringify(config),
+        '--task',
+        taskPath,
+      ],
+      { env, cwd: podDir },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf-8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf-8');
+    });
+    child.on('close', (code: number | null) => resolve({ stdout, stderr, code }));
+  });
+}
+
+/**
+ * Fake GKE API whose pod runs the REAL `boty-kernel` binary with the manifest's
+ * BOTY_CONFIG, so the pod log is genuine kernel output (meter + done events).
+ */
+function fakeGkeFetchRunningKernel(
+  submitted: SubmittedManifest[],
+  binary: string,
+  workRoot: string,
+): { fetchFn: typeof fetch; podLogs: () => string } {
+  const pods = new Map<string, { logs: string; exitCode: number }>();
+  const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? 'GET';
+    if (method === 'POST' && url.endsWith('/jobs')) {
+      const manifest = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as SubmittedManifest;
+      submitted.push(manifest);
+      const run = await runKernelBinary(binary, manifestConfig(manifest), workRoot);
+      pods.set(`${manifest.metadata.name}-pod`, { logs: run.stdout, exitCode: run.code ?? 1 });
+      return jsonResponse({ status: { active: 1 } }, 201);
+    }
+    if (method === 'GET' && url.includes('/jobs/')) {
+      return jsonResponse({ status: { succeeded: 1 } });
+    }
+    if (method === 'GET' && url.includes('/pods?labelSelector=')) {
+      const selector = decodeURIComponent(url.split('labelSelector=')[1] ?? '');
+      const jobName = selector.replace(/^job-name=/, '');
+      const pod = pods.get(`${jobName}-pod`);
+      return jsonResponse({
+        items: [
+          {
+            metadata: { name: `${jobName}-pod` },
+            status: {
+              containerStatuses: [
+                {
+                  name: 'boty-kernel',
+                  state: { terminated: { exitCode: pod?.exitCode ?? 1 } },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    if (method === 'GET' && url.includes('/pods/') && url.includes('/log')) {
+      const podName = decodeURIComponent(url.split('/pods/')[1]?.split('/log')[0] ?? '');
+      return textResponse(pods.get(podName)?.logs ?? '');
+    }
+    return textResponse('not found', 404);
+  });
+  return {
+    fetchFn,
+    podLogs: (): string => Array.from(pods.values()).map(pod => pod.logs).join('\n'),
+  };
+}
+
+function builderThenVerifierDag(): DagSpec {
+  const budget = { maxAttempts: 1, timeoutMs: 30_000 };
+  return {
+    nodes: [
+      { id: 'builder', role: 'builder', task: 'Build', fileScope: ['.'], inputs: [], budget },
+      { id: 'verifier', role: 'verifier', task: 'Verify', fileScope: ['.'], inputs: ['builder'], budget },
+    ],
+    edges: [{ from: 'builder', to: 'verifier' }],
+    maxParallelism: 1,
+    totalBudgetCap: 2,
+  };
+}
+
+function singleBuilderDag(): DagSpec {
+  return {
+    nodes: [
+      {
+        id: 'builder',
+        role: 'builder',
+        task: 'Build',
+        fileScope: ['.'],
+        inputs: [],
+        budget: { maxAttempts: 1, timeoutMs: 30_000 },
+      },
+    ],
+    edges: [],
+    maxParallelism: 1,
+    totalBudgetCap: 1,
+  };
+}
+
 describe('per-pod cost limit', () => {
-  it('(a) an end-to-end GKE-mode run cannot spend past its stop', async () => {
+  it('(a) an end-to-end GKE-mode run cannot spend past its stop', async ctx => {
+    const binary = findKernelBinary();
+    if (binary === undefined) {
+      ctx.skip();
+      return;
+    }
+
     const db = new MemorySpendDb();
     const events = new MemoryEvents();
-    const capUsd = 0.30;
+    const capUsd = 0.10;
     const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
       capUsd,
       now: (): Date => DECEMBER,
       events,
     });
 
-    // Each pod reports 1M input + 100k output on Qwen = $0.096 (under the $0.25 pod cap).
-    const podTokens = { input: 1_000_000, cached: 0, output: 100_000 };
-    const perPodCost = priceModelCall(QWEN, {
-      inputTokens: podTokens.input,
-      outputTokens: podTokens.output,
-      cachedInputTokens: podTokens.cached,
+    // One kernel turn: 1M input + 100k output on Qwen = $0.096.
+    const settledCostUsd = priceModelCall(QWEN, {
+      inputTokens: 1_000_000,
+      outputTokens: 100_000,
+      cachedInputTokens: 0,
     });
-    expect(perPodCost).toBeCloseTo(0.096, 8);
+    expect(settledCostUsd).toBeCloseTo(0.096, 8);
 
+    const modelServer = await startFakeModelServer();
     const submitted: SubmittedManifest[] = [];
-    const runner = new GkeBotyRunner({
-      clusterEndpoint: 'https://gke.test.local',
-      pollIntervalMs: 5,
-      fetchFn: fakeGkeFetch(submitted, podTokens),
-      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    try {
+      await withTempDir(async testDir => {
+        const fakeGke = fakeGkeFetchRunningKernel(submitted, binary, join(testDir, 'pod'));
+        const runner = new GkeBotyRunner({
+          clusterEndpoint: 'https://gke.test.local',
+          pollIntervalMs: 5,
+          fetchFn: fakeGke.fetchFn,
+          getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+        });
+        const builder = new GkeBotyRuntime({
+          runner,
+          ticketId: 'ticket-cap',
+          role: 'builder',
+          model: QWEN,
+          baseUrl: modelServer.url,
+          guard,
+        });
+
+        const result = await new DagExecutor({
+          repoPath: testDir,
+          boardPath: join(testDir, 'board.jsonl'),
+          roleRuntimes: new Map<string, Runtime>([['builder', builder]]),
+          hfSpend: { guard, runId: 'ticket-cap' },
+        }).execute(singleBuilderDag());
+
+        // The pod's stop is the manifest's max_cost_usd: what's left under the
+        // monthly cap, never above the $0.25 per-pod ceiling.
+        expect(submitted).toHaveLength(1);
+        const cfg = manifestConfig(submitted[0] as SubmittedManifest);
+        const reservationUsd = cfg['max_cost_usd'] as number;
+        expect(reservationUsd).toBeCloseTo(capUsd, 10);
+        expect(reservationUsd).toBeLessThan(DEFAULT_POD_MAX_COST_USD);
+        expect(cfg['base_url']).toBe(modelServer.url);
+
+        // The real kernel refused the second model call BEFORE sending it:
+        // $0.096 spent + 32_000 max_tokens * $0.36/M worst case > $0.10 cap.
+        expect(modelServer.requests).toHaveLength(1);
+        const firstRequest = modelServer.requests[0] as Record<string, unknown>;
+        expect(firstRequest['max_tokens']).toBe(32_000);
+
+        // The pod log is real kernel output: it stopped on max_cost_usd after
+        // one turn and reported the actual cost.
+        const doneLine = fakeGke
+          .podLogs()
+          .split('\n')
+          .map(line => line.trim())
+          .filter(line => line.startsWith('{'))
+          .map(line => JSON.parse(line) as Record<string, unknown>)
+          .find(event => event['type'] === 'done');
+        expect(doneLine?.['stop_reason']).toBe('max_cost_usd');
+        expect(doneLine?.['turns']).toBe(1);
+        expect(doneLine?.['total_cost_usd'] as number).toBeCloseTo(settledCostUsd, 8);
+
+        // The run settles the actual cost, not the reservation.
+        const callDoc = db.docs.get(spendCallPath(MONTH, 'ticket-cap:builder:1'));
+        expect(callDoc?.['state']).toBe('settled');
+        expect(callDoc?.['costUsd'] as number).toBeCloseTo(settledCostUsd, 8);
+        expect(callDoc?.['reservedUsd'] as number).toBeCloseTo(settledCostUsd, 8);
+        // No router-reported cost in the fake response -> computed, never hf_billed.
+        expect(callDoc?.['costSource']).toBe('computed');
+
+        // Month ledger: reservation minus release equals the settled cost,
+        // exact to 6 decimals.
+        const monthTotal = db.docs.get(spendMonthPath(MONTH))?.['totalUsd'] as number;
+        const releaseUsd = reservationUsd - settledCostUsd;
+        expect(Number((reservationUsd - releaseUsd).toFixed(6))).toBe(
+          Number(settledCostUsd.toFixed(6)),
+        );
+        expect(Number(monthTotal.toFixed(6))).toBe(Number(settledCostUsd.toFixed(6)));
+        expect(monthTotal).toBeLessThanOrEqual(capUsd);
+        expect(result.success).toBe(true);
+      });
+    } finally {
+      await modelServer.close();
+    }
+  });
+
+  it('(a2) a second pod only gets what is left and its kernel refuses the call up front', async ctx => {
+    const binary = findKernelBinary();
+    if (binary === undefined) {
+      ctx.skip();
+      return;
+    }
+
+    const db = new MemorySpendDb();
+    const capUsd = 0.10;
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd,
+      now: (): Date => DECEMBER,
     });
-    const builder = new GkeBotyRuntime({
-      runner,
-      ticketId: 'ticket-cap',
-      role: 'builder',
-      model: QWEN,
-      guard,
-    });
-    const verifier = new GkeBotyRuntime({
-      runner,
-      ticketId: 'ticket-cap',
-      role: 'verifier',
-      model: QWEN,
-      guard,
+    const perPodCost = priceModelCall(QWEN, {
+      inputTokens: 1_000_000,
+      outputTokens: 100_000,
+      cachedInputTokens: 0,
     });
 
-    await withTempDir(async testDir => {
-      const result = await new DagExecutor({
-        repoPath: testDir,
-        boardPath: join(testDir, 'board.jsonl'),
-        roleRuntimes: new Map<string, Runtime>([
-          ['builder', builder],
-          ['verifier', verifier],
-        ]),
-        hfSpend: { guard, runId: 'ticket-cap' },
-      }).execute(twoNodeDag());
+    const modelServer = await startFakeModelServer();
+    const submitted: SubmittedManifest[] = [];
+    try {
+      await withTempDir(async testDir => {
+        const fakeGke = fakeGkeFetchRunningKernel(submitted, binary, join(testDir, 'pod'));
+        const runner = new GkeBotyRunner({
+          clusterEndpoint: 'https://gke.test.local',
+          pollIntervalMs: 5,
+          fetchFn: fakeGke.fetchFn,
+          getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+        });
+        const runtimeFor = (role: string): GkeBotyRuntime =>
+          new GkeBotyRuntime({
+            runner,
+            ticketId: 'ticket-two',
+            role,
+            model: QWEN,
+            baseUrl: modelServer.url,
+            guard,
+          });
 
-      // Every pod's stop is the manifest's max_cost_usd, never above $0.25.
-      expect(submitted).toHaveLength(2);
-      const firstCfg = manifestConfig(submitted[0] as SubmittedManifest);
-      expect(firstCfg['max_cost_usd']).toBe(DEFAULT_POD_MAX_COST_USD);
-      // The second pod only gets what is left under the monthly cap.
-      const secondCfg = manifestConfig(submitted[1] as SubmittedManifest);
-      expect(secondCfg['max_cost_usd'] as number).toBeCloseTo(capUsd - perPodCost, 10);
-      expect(secondCfg['max_cost_usd'] as number).toBeLessThan(DEFAULT_POD_MAX_COST_USD);
+        await new DagExecutor({
+          repoPath: testDir,
+          boardPath: join(testDir, 'board.jsonl'),
+          roleRuntimes: new Map<string, Runtime>([
+            ['builder', runtimeFor('builder')],
+            ['verifier', runtimeFor('verifier')],
+          ]),
+          hfSpend: { guard, runId: 'ticket-two' },
+        }).execute(builderThenVerifierDag());
 
-      // Month-to-date spend never passes the cap.
-      const monthTotal = db.docs.get(spendMonthPath(MONTH))?.['totalUsd'] as number;
-      expect(monthTotal).toBeLessThanOrEqual(capUsd);
-      expect(monthTotal).toBeCloseTo(perPodCost * 2, 8);
-      expect(result.success).toBe(true);
-    });
+        expect(submitted).toHaveLength(2);
+        const firstCfg = manifestConfig(submitted[0] as SubmittedManifest);
+        expect(firstCfg['max_cost_usd']).toBeCloseTo(capUsd, 10);
+        const secondCfg = manifestConfig(submitted[1] as SubmittedManifest);
+        expect(secondCfg['max_cost_usd'] as number).toBeCloseTo(capUsd - perPodCost, 10);
+        expect(secondCfg['max_cost_usd'] as number).toBeLessThan(DEFAULT_POD_MAX_COST_USD);
+
+        // Only the builder's call reached the model server: the verifier pod's
+        // kernel refused its call because the worst case ($0.01152 for 32_000
+        // output tokens) does not fit in the $0.004 it was given.
+        expect(modelServer.requests).toHaveLength(1);
+        const doneLines = fakeGke
+          .podLogs()
+          .split('\n')
+          .map(line => line.trim())
+          .filter(line => line.startsWith('{'))
+          .map(line => JSON.parse(line) as Record<string, unknown>)
+          .filter(event => event['type'] === 'done');
+        expect(doneLines).toHaveLength(2);
+        expect(doneLines[0]?.['stop_reason']).toBe('max_cost_usd');
+        expect(doneLines[0]?.['turns']).toBe(1);
+        expect(doneLines[1]?.['stop_reason']).toBe('max_cost_usd');
+        expect(doneLines[1]?.['turns']).toBe(0);
+
+        // Month-to-date spend never passes the cap.
+        const monthTotal = db.docs.get(spendMonthPath(MONTH))?.['totalUsd'] as number;
+        expect(monthTotal).toBeLessThanOrEqual(capUsd);
+      });
+    } finally {
+      await modelServer.close();
+    }
   });
 
   it('(b) run-ticket cannot start a pod without a cost limit: manifest must contain max_cost_usd', () => {
@@ -279,6 +608,62 @@ describe('per-pod cost limit', () => {
       model: QWEN,
     });
     expect(denied.allowed).toBe(false);
+  });
+
+  it('records cost_source: hf_billed only when the router reports a cost', async () => {
+    const db = new MemorySpendDb();
+    const events = new MemoryEvents();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => DECEMBER,
+      events,
+    });
+
+    // Router reported a cost -> hf_billed.
+    await guard.beginCall({ callId: 'billed', runId: 'run-src', model: QWEN, ...HF_PRICES.defaultNextCall });
+    const billed = await guard.finishCall({
+      callId: 'billed',
+      runId: 'run-src',
+      seq: 1,
+      model: QWEN,
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      hfCostUsd: 0.061,
+    });
+    expect(billed.event.data.costSource).toBe('hf_billed');
+    expect(billed.event.data.hfCostUsd).toBe(0.061);
+    expect(db.docs.get(spendCallPath(MONTH, 'billed'))).toMatchObject({
+      state: 'settled',
+      costSource: 'hf_billed',
+      hfCostUsd: 0.061,
+    });
+
+    // No router cost -> computed, and never labelled hf_billed.
+    await guard.beginCall({ callId: 'computed', runId: 'run-src', model: QWEN, ...HF_PRICES.defaultNextCall });
+    const computed = await guard.finishCall({
+      callId: 'computed',
+      runId: 'run-src',
+      seq: 2,
+      model: QWEN,
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+    });
+    expect(computed.event.data.costSource).toBe('computed');
+    expect(computed.event.data.hfCostUsd).toBeUndefined();
+    const computedDoc = db.docs.get(spendCallPath(MONTH, 'computed'));
+    expect(computedDoc).toMatchObject({ state: 'settled', costSource: 'computed' });
+    expect(computedDoc?.['hfCostUsd']).toBeUndefined();
+
+    // A pod settle with no router cost is computed too.
+    const podCallId = 'ticket-src:builder:1';
+    await guard.reservePodCap({ callId: podCallId, runId: 'ticket-src', model: QWEN });
+    await guard.settlePodCall({ callId: podCallId, costUsd: 0.01 });
+    expect(db.docs.get(spendCallPath(MONTH, podCallId))).toMatchObject({
+      costSource: 'computed',
+      costUsd: 0.01,
+    });
   });
 
   it('settles actual cost and releases the unused reservation, including on failure', async () => {

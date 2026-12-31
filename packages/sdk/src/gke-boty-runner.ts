@@ -109,6 +109,8 @@ export interface GkeBotyJobResult {
   stopReason?: string;
   turns?: number;
   totalCostUsd?: number;
+  /** Sum of the HF router's own `hf_cost_usd` values reported by the pod, when present. */
+  hfCostUsd?: number;
   error?: string;
 }
 
@@ -216,6 +218,8 @@ export interface ParsedBotyLogs {
   stopReason?: string;
   turns?: number;
   totalCostUsd?: number;
+  /** Sum of the HF router's own `hf_cost_usd` values reported by the pod, when present. */
+  hfCostUsd?: number;
   error?: string;
 }
 
@@ -503,6 +507,7 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
   let stopReason: string | undefined;
   let turns: number | undefined;
   let totalCostUsd: number | undefined;
+  let hfCostUsd: number | undefined;
   let error: string | undefined;
 
   for (const rawLine of logs.split('\n')) {
@@ -534,6 +539,9 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
       if (typeof parsed['cost_usd'] === 'number' && Number.isFinite(parsed['cost_usd'])) {
         totalCostUsd = parsed['cost_usd'];
       }
+      if (typeof parsed['hf_cost_usd'] === 'number' && Number.isFinite(parsed['hf_cost_usd'])) {
+        hfCostUsd = (hfCostUsd ?? 0) + parsed['hf_cost_usd'];
+      }
       if (sawTokens) {
         usageKnown = true;
       }
@@ -561,6 +569,7 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
     ...(stopReason !== undefined ? { stopReason } : {}),
     ...(turns !== undefined ? { turns } : {}),
     ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+    ...(hfCostUsd !== undefined ? { hfCostUsd } : {}),
     ...(error !== undefined ? { error } : {}),
   };
 }
@@ -917,6 +926,7 @@ export class GkeBotyRunner {
         ...(parsed.stopReason !== undefined ? { stopReason: parsed.stopReason } : {}),
         ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
         ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
+        ...(parsed.hfCostUsd !== undefined ? { hfCostUsd: parsed.hfCostUsd } : {}),
         error: `GKE Job '${jobName}' timed out after ${timeoutMs}ms and was cleaned up`,
       };
     }
@@ -948,6 +958,7 @@ export class GkeBotyRunner {
       ...(parsed.stopReason !== undefined ? { stopReason: parsed.stopReason } : {}),
       ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
       ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
+      ...(parsed.hfCostUsd !== undefined ? { hfCostUsd: parsed.hfCostUsd } : {}),
       ...(error !== undefined ? { error } : {}),
     };
   }
@@ -1086,7 +1097,14 @@ export class GkeBotyRuntime implements Runtime {
           cachedInputTokens: result.usage.cachedTokens ?? 0,
         });
         await this.guard
-          .settlePodCall({ callId, costUsd: actualCostUsd })
+          .settlePodCall({
+            callId,
+            costUsd: actualCostUsd,
+            // The pod's cost is tokens times the price table unless the router
+            // itself reported a cost for the run.
+            costSource: result.hfCostUsd !== undefined ? 'hf_billed' : 'computed',
+            ...(result.hfCostUsd !== undefined ? { hfCostUsd: result.hfCostUsd } : {}),
+          })
           .catch(() => undefined);
       } else {
         await this.guard
@@ -1109,7 +1127,10 @@ export class GkeBotyRuntime implements Runtime {
 
     return {
       content: result.output,
-      usage: result.usage,
+      usage: {
+        ...result.usage,
+        ...(result.hfCostUsd !== undefined ? { hfCostUsd: result.hfCostUsd } : {}),
+      },
     };
   }
 

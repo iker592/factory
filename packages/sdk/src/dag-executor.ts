@@ -426,6 +426,7 @@ export class DagExecutor {
         cachedInputTokens: usage.cachedTokens ?? 0,
         usd: finished.costUsd,
         ...(usage.hfCostUsd !== undefined ? { hfCostUsd: usage.hfCostUsd } : {}),
+        costSource: finished.event.data.costSource,
         cacheHitRate,
       },
     });

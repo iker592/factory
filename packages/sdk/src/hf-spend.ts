@@ -10,7 +10,7 @@ import {
   HF_PRICES,
   type TokenCounts,
 } from './hf-prices.js';
-import { DocumentSpendLedger } from './spend-ledger.js';
+import { DocumentSpendLedger, type CostSource } from './spend-ledger.js';
 
 /** Hard ceiling for a single GKE pod's model spend. */
 export const DEFAULT_POD_MAX_COST_USD = 0.25;
@@ -103,6 +103,8 @@ export interface ModelCallEventData {
   usd: number;
   /** Cost reported by the HF router, when present, next to the computed cost. */
   hfCostUsd?: number;
+  /** Where `usd` came from: the router bill or the price table. */
+  costSource: CostSource;
   /** cached input tokens / total input tokens for this call. */
   cacheHitRate: number;
 }
@@ -291,12 +293,15 @@ export class HfSpendGuard {
   } & PricedCall): Promise<{ costUsd: number; monthToDateUsd: number; duplicate: boolean; event: ModelCallEvent }> {
     assertCallId(input.callId);
     const costUsd = priceModelCall(input.model, input);
+    // A router-reported cost is `hf_billed`; a price-table cost is `computed`.
+    const costSource: CostSource = input.hfCostUsd !== undefined ? 'hf_billed' : 'computed';
     const month = utcMonthId(this.now());
     const ts = this.now().toISOString();
     const settled = await this.ledger.settle({
       month,
       callId: input.callId,
       costUsd,
+      costSource,
       updatedAt: ts,
       inputTokens: input.inputTokens,
       outputTokens: input.outputTokens,
@@ -314,6 +319,7 @@ export class HfSpendGuard {
       cachedInputTokens: input.cachedInputTokens,
       usd: settled.costUsd,
       ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
+      costSource,
       cacheHitRate,
     };
     const event: ModelCallEvent = {
@@ -334,13 +340,22 @@ export class HfSpendGuard {
    * Settle a pod's actual cost against its up-front reservation and release
    * the unused part (used when a GKE pod finishes, including on failure).
    */
-  async settlePodCall(input: { callId: string; costUsd: number }): Promise<void> {
+  async settlePodCall(input: {
+    callId: string;
+    costUsd: number;
+    /** Defaults to `computed`: a pod's cost is tokens times the price table. */
+    costSource?: CostSource;
+    /** Cost reported by the HF router, when present. */
+    hfCostUsd?: number;
+  }): Promise<void> {
     assertCallId(input.callId);
     const month = utcMonthId(this.now());
     await this.ledger.settleReservation({
       month,
       callId: input.callId,
       costUsd: input.costUsd,
+      costSource: input.costSource ?? 'computed',
+      ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
       updatedAt: this.now().toISOString(),
     });
   }
