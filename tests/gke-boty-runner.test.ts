@@ -88,6 +88,7 @@ describe('GKE boty job manifest & log parsing', () => {
         role: 'builder',
         task: 'Fix the bug',
         model: 'Qwen/Qwen4-35B-A3B',
+        maxCostUsd: 0.25,
         timeoutMs: 120_000,
       },
       cfg,
@@ -141,6 +142,7 @@ describe('GKE boty job manifest & log parsing', () => {
         role: 'builder',
         task: 'Implement feature',
         model: 'Qwen/Qwen4-35B-A3B:primeintellect',
+        maxCostUsd: 0.25,
         repo: 'iker592/factory',
         branch: 'boty/ticket-t-2',
       },
@@ -184,6 +186,7 @@ describe('GKE boty job manifest & log parsing', () => {
         ticketId: 'T-3',
         role: 'verifier',
         task: 'Verify feature',
+        maxCostUsd: 0.25,
         repo: 'iker592/factory',
         branch: 'boty/ticket-t-3',
         baseBranch: 'develop',
@@ -271,6 +274,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'BOTY-3',
       role: 'builder',
       task: 'Run tests',
+      maxCostUsd: 0.25,
       timeoutMs: 5_000,
     });
 
@@ -317,6 +321,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'disc-1',
       role: 'verifier',
       task: 'Verify build',
+      maxCostUsd: 0.25,
     });
 
     expect(result.status).toBe('succeeded');
@@ -381,6 +386,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'fail-1',
       role: 'builder',
       task: 'Broken task',
+      maxCostUsd: 0.25,
     });
 
     expect(result.status).toBe('failed');
@@ -419,6 +425,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'slow-1',
       role: 'builder',
       task: 'Hang forever',
+      maxCostUsd: 0.25,
       timeoutMs: 30,
     });
 
@@ -440,7 +447,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
     });
 
     await expect(
-      runner.runJob({ ticketId: 'err-1', role: 'builder', task: 'Do work' }),
+      runner.runJob({ ticketId: 'err-1', role: 'builder', task: 'Do work', maxCostUsd: 0.25 }),
     ).rejects.toThrow(/Kubernetes create Job failed \(403\)/);
   });
 });
@@ -495,7 +502,7 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     expect(runtimes.get('builder')?.getName()).toBe('gke-boty');
     // getModel() stays un-suffixed so HfSpendGuard priceModelCall() matches HF_PRICES.models
     expect(runtimes.get('builder')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
-    expect(runtimes.get('reviewer')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
+    expect(runtimes.get('reviewer')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
 
     await runtimes.get('builder')?.complete({ messages: [{ role: 'user', content: 'build' }] });
     await runtimes.get('reviewer')?.complete({ messages: [{ role: 'user', content: 'review' }] });
@@ -512,7 +519,7 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     const reviewerCfg = JSON.parse(reviewerEnv.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
       model?: string;
     };
-    expect(reviewerCfg.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017:cohere');
+    expect(reviewerCfg.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214:together');
   });
 
   it('runs a full ticket DAG via productionDeps when BOTY_EXECUTION_MODE=gke', async () => {

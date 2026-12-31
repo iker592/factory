@@ -701,6 +701,93 @@ async fn test_max_cost_usd_hard_limit() {
     )));
 }
 
+/// 5b. Worst-case check BEFORE the call: prompt tokens * input price +
+/// max_tokens (default 16_000) * output price must fit under max_cost_usd.
+#[tokio::test]
+async fn test_worst_case_check_refuses_call_before_it_happens() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_text_chunks(&["should never be called"], 10, 0, 5))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // Qwen output price is $0.36/M, so 16_000 default max_tokens alone is
+    // $0.00576 worst case: a $0.001 cap must refuse the call up front.
+    let config = RunConfig {
+        base_url,
+        model: "Qwen/Qwen4-35B-A3B:primeintellect".to_string(),
+        max_cost_usd: Some(0.001),
+        max_turns: 5,
+        ..RunConfig::default()
+    };
+
+    let out = Kernel::new()
+        .run_task(
+            "sess-worst-case",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("worst-case refusal should return Ok with stopped meta");
+
+    assert_eq!(out.meta.turns, 0);
+    assert_eq!(out.meta.status, "stopped");
+    assert_eq!(out.meta.stop_reason.as_deref(), Some("max_cost_usd"));
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        0,
+        "the refused call must never reach the provider"
+    );
+}
+
+/// 5c. max_tokens defaults to 16_000 in the request payload and in the
+/// worst-case calculation; an explicit max_tokens is honored.
+#[tokio::test]
+async fn test_max_tokens_defaults_to_16000() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_text_chunks(&["done"], 100, 0, 5))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let config = RunConfig {
+        base_url,
+        model: "Qwen/Qwen4-35B-A3B:primeintellect".to_string(),
+        max_cost_usd: Some(1.0),
+        max_turns: 2,
+        ..RunConfig::default()
+    };
+    assert_eq!(config.resolved_max_tokens(), 16_000);
+
+    Kernel::new()
+        .run_task(
+            "sess-max-tokens",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("run should succeed");
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs[0]["max_tokens"].as_u64(), Some(16_000));
+}
+
 /// 6. Concurrent SSE streaming + WebSocket + ticket auth enforcement + cancel.
 #[tokio::test]
 async fn test_serve_concurrent_sse_ws_ticket_auth_and_cancel() {

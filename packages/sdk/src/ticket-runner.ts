@@ -89,6 +89,10 @@ export interface CreateTicketRoleRuntimesOptions {
   traceId?: string;
   /** Run id recorded on the pod (defaults to the ticket id). */
   runId?: string;
+  /** Spend guard used to reserve each pod's cost limit up front. */
+  guard?: HfSpendGuard;
+  /** Per-pod cost ceiling (default $0.25, further limited by what's left). */
+  podMaxCostUsd?: number;
 }
 
 /**
@@ -127,6 +131,10 @@ export function createTicketRoleRuntimes(
               : {}),
             ...(options.traceId !== undefined ? { traceId: options.traceId } : {}),
             ...(options.runId !== undefined ? { runId: options.runId } : {}),
+            ...(options.guard !== undefined ? { guard: options.guard } : {}),
+            ...(options.podMaxCostUsd !== undefined
+              ? { podMaxCostUsd: options.podMaxCostUsd }
+              : {}),
           }),
         ];
       }),
@@ -369,6 +377,9 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
 
   const maxRepairAttempts = deps.maxRepairAttempts ?? 2;
   let currentDag = deps.dag;
+  // Run-wide token totals so the run summary reports the cache hit rate.
+  let totalInputTokens = 0;
+  let totalCachedInputTokens = 0;
   let gatePrUrl: string | undefined;
   // Every local verify check span and GitHub CI check span is accumulated
   // across the whole run and exported ONCE at the end (bounded total time).
@@ -377,14 +388,23 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
   try {
   for (let repairAttempt = 0; ; repairAttempt += 1) {
     const execution = await executeTicketDag(ticketId, deps, currentDag);
+    for (const event of execution.events) {
+      if (event.type !== 'model_call' || !event.data) continue;
+      const input = event.data['inputTokens'];
+      const cached = event.data['cachedInputTokens'];
+      if (typeof input === 'number') totalInputTokens += input;
+      if (typeof cached === 'number') totalCachedInputTokens += cached;
+    }
+    const cacheHitRate =
+      totalInputTokens === 0 ? 0 : totalCachedInputTokens / totalInputTokens;
 
     if (execution.stoppedReason === 'budget_exceeded') {
-      await finalizeRun(deps.runStore, ticketId, 'failed');
+      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
       return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
     }
 
     if (!execution.success) {
-      await finalizeRun(deps.runStore, ticketId, 'failed');
+      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
       return { started: true, ticketId, success: false, stoppedReason: 'dag_failed' };
     }
 
@@ -406,12 +426,12 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     }
     if (local !== null && !local.passed) {
       if (repairAttempt >= maxRepairAttempts) {
-        await finalizeRun(deps.runStore, ticketId, 'failed');
+        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
         return { started: true, ticketId, success: false, stoppedReason: 'ci_failed' };
       }
       const repairDecision = await deps.guard.decide(deps.nextCall);
       if (!repairDecision.allowed) {
-        await finalizeRun(deps.runStore, ticketId, 'failed');
+        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
         return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
       }
       currentDag = applyRepairFeedback(deps.dag, {
@@ -432,16 +452,16 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
       pendingChecks.push(...ciGateChecks(gate));
       if (!gate.passed) {
         if (gate.stoppedReason === 'ci_timeout') {
-          await finalizeRun(deps.runStore, ticketId, 'failed');
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
           return { started: true, ticketId, success: false, stoppedReason: 'ci_timeout' };
         }
         if (repairAttempt >= maxRepairAttempts) {
-          await finalizeRun(deps.runStore, ticketId, 'failed');
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
           return { started: true, ticketId, success: false, stoppedReason: 'ci_failed' };
         }
         const repairDecision = await deps.guard.decide(deps.nextCall);
         if (!repairDecision.allowed) {
-          await finalizeRun(deps.runStore, ticketId, 'failed');
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
           return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
         }
         currentDag = applyRepairFeedback(deps.dag, {
@@ -458,7 +478,7 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     // verifyCi (when wired). This is the ONLY place `passed` is ever written,
     // so runStore sees 'running' -> 'failed' on any CI failure/timeout/budget
     // stop and NEVER 'passed' before GitHub CI is green.
-    await finalizeRun(deps.runStore, ticketId, 'passed');
+    await finalizeRun(deps.runStore, ticketId, 'passed', cacheHitRate);
     return { started: true, ticketId, success: true, ...(gatePrUrl !== undefined ? { prUrl: gatePrUrl } : {}) };
   }
   } finally {
@@ -487,11 +507,13 @@ async function finalizeRun(
   runStore: RunStore | undefined,
   ticketId: string,
   status: 'passed' | 'failed',
+  cacheHitRate?: number,
 ): Promise<void> {
   if (!runStore) return;
   await runStore.upsertRun(ticketId, {
     status,
     finishedAt: new Date().toISOString(),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
   });
 }
 

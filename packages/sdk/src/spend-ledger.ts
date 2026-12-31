@@ -40,6 +40,10 @@ export interface DeniedCall {
   totalUsd: number;
 }
 
+export type PodCapReservation =
+  | { ok: true; maxCostUsd: number; totalUsd: number; reservedUsd: number }
+  | { ok: false; totalUsd: number; remainingUsd: number };
+
 export interface SettledCall {
   totalUsd: number;
   duplicate: boolean;
@@ -121,6 +125,106 @@ export class DocumentSpendLedger {
     });
   }
 
+  /**
+   * Reserve a per-pod cost limit for `callId` in one transaction.
+   *
+   * "What's left" = monthly cap - month-to-date spend - outstanding
+   * reservations, EXCLUDING this call's own existing reservation (and the
+   * ticket `admit:{runId}` hold, which the first real call takes over), so a
+   * pod tops its reservation up to min(podCapUsd, what's left) instead of
+   * double-counting itself.
+   */
+  async reservePodCap(input: {
+    month: string;
+    callId: string;
+    capUsd: number;
+    podCapUsd: number;
+    updatedAt: string;
+    model: string;
+    runId: string;
+  }): Promise<PodCapReservation> {
+    return this.db.transaction(async (tx): Promise<PodCapReservation> => {
+      const monthPath = spendMonthPath(input.month);
+      const callPath = spendCallPath(input.month, input.callId);
+      const monthSnap = await tx.get(monthPath);
+      const callSnap = await tx.get(callPath);
+      const totalUsd = readNumber(monthSnap.data(), 'totalUsd');
+      const existing = callSnap.data();
+      const state = readState(existing);
+      if (state === 'settled') {
+        return { ok: true, maxCostUsd: 0, totalUsd, reservedUsd: 0 };
+      }
+      const existingReserved = state === 'reserved' ? readNumber(existing, 'reservedUsd') : 0;
+      const admitPath = spendCallPath(input.month, `admit:${input.runId}`);
+      let held = 0;
+      if (admitPath !== callPath) {
+        const admitSnap = await tx.get(admitPath);
+        if (readState(admitSnap.data()) === 'reserved') {
+          held = readNumber(admitSnap.data(), 'reservedUsd');
+        }
+      }
+      const remainingUsd = input.capUsd - (totalUsd - existingReserved - held);
+      const maxCostUsd = Math.min(input.podCapUsd, remainingUsd);
+      if (!(maxCostUsd > 0)) {
+        return { ok: false, totalUsd, remainingUsd };
+      }
+      const delta = maxCostUsd - existingReserved - held;
+      if (totalUsd + delta > input.capUsd) {
+        return { ok: false, totalUsd, remainingUsd };
+      }
+      if (held > 0) tx.delete(admitPath);
+      tx.set(callPath, {
+        ...(existing ?? {}),
+        state: 'reserved',
+        model: input.model,
+        runId: input.runId,
+        reservedUsd: maxCostUsd,
+        costUsd: 0,
+        ts: input.updatedAt,
+      });
+      tx.set(monthPath, {
+        totalUsd: totalUsd + delta,
+        updatedAt: input.updatedAt,
+      });
+      return { ok: true, maxCostUsd, totalUsd: totalUsd + delta, reservedUsd: maxCostUsd };
+    });
+  }
+
+  /**
+   * Settle a pod's actual cost against its up-front reservation, releasing the
+   * unused part. The call stays `reserved` so the per-call settle() that
+   * follows still records the settled document and its model_call event.
+   */
+  async settleReservation(input: {
+    month: string;
+    callId: string;
+    costUsd: number;
+    updatedAt: string;
+  }): Promise<void> {
+    await this.db.transaction(async (tx): Promise<void> => {
+      const monthPath = spendMonthPath(input.month);
+      const callPath = spendCallPath(input.month, input.callId);
+      const monthSnap = await tx.get(monthPath);
+      const callSnap = await tx.get(callPath);
+      const existing = callSnap.data();
+      if (readState(existing) !== 'reserved') return;
+      if (existing?.['usageUnknown'] === true) return;
+      const totalUsd = readNumber(monthSnap.data(), 'totalUsd');
+      const reservedUsd = readNumber(existing, 'reservedUsd');
+      const nextReserved = Math.max(0, input.costUsd);
+      tx.set(callPath, {
+        ...existing,
+        reservedUsd: nextReserved,
+        costUsd: nextReserved,
+        ts: input.updatedAt,
+      });
+      tx.set(monthPath, {
+        totalUsd: totalUsd - reservedUsd + nextReserved,
+        updatedAt: input.updatedAt,
+      });
+    });
+  }
+
   async settle(input: {
     month: string;
     callId: string;
@@ -129,6 +233,8 @@ export class DocumentSpendLedger {
     inputTokens: number;
     outputTokens: number;
     cachedInputTokens: number;
+    /** Cost reported by the HF router, when present. */
+    hfCostUsd?: number;
   }): Promise<SettledCall> {
     return this.db.transaction(async (tx): Promise<SettledCall> => {
       const monthPath = spendMonthPath(input.month);
@@ -145,14 +251,18 @@ export class DocumentSpendLedger {
       const prior: Record<string, unknown> = { ...(existing ?? {}) };
       delete prior['usageUnknown'];
       delete prior['usageUnknownReason'];
+      const cacheHitRate =
+        input.inputTokens === 0 ? 0 : input.cachedInputTokens / input.inputTokens;
       tx.set(callPath, {
         ...prior,
         state: 'settled',
         costUsd: input.costUsd,
+        ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
         reservedUsd,
         inputTokens: input.inputTokens,
         outputTokens: input.outputTokens,
         cachedInputTokens: input.cachedInputTokens,
+        cacheHitRate,
         ts: input.updatedAt,
       });
       tx.set(monthPath, {

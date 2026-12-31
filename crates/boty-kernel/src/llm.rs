@@ -98,9 +98,7 @@ impl LlmClient {
         if let Some(temp) = config.temperature {
             payload["temperature"] = json!(temp);
         }
-        if let Some(max_tokens) = config.max_tokens {
-            payload["max_tokens"] = json!(max_tokens);
-        }
+        payload["max_tokens"] = json!(config.resolved_max_tokens());
 
         let mut req = self.http.post(&url).json(&payload);
         if let Some(key) = config.resolved_api_key() {
@@ -234,9 +232,7 @@ impl LlmClient {
         if let Some(temp) = config.temperature {
             payload["temperature"] = json!(temp);
         }
-        if let Some(max_tokens) = config.max_tokens {
-            payload["max_output_tokens"] = json!(max_tokens);
-        }
+        payload["max_output_tokens"] = json!(config.resolved_max_tokens());
 
         let mut req = self.http.post(&url).json(&payload);
         if let Some(key) = config.resolved_api_key() {
@@ -664,10 +660,18 @@ fn parse_usage_object(u: &serde_json::Map<String, Value>) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
+    let hf_cost_usd = u
+        .get("cost")
+        .or_else(|| u.get("total_cost"))
+        .or_else(|| u.get("cost_usd"))
+        .and_then(|v| v.as_f64())
+        .filter(|c| c.is_finite() && *c >= 0.0);
+
     TokenUsage {
         input_tokens,
         cached_tokens,
         output_tokens,
+        hf_cost_usd,
     }
 }
 

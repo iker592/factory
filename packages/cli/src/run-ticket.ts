@@ -60,7 +60,13 @@ export interface ProductionStorageFactories {
   }>;
   createRoleRuntimes?: (
     ticketId: string,
-    context?: { repo: string; branch: string; baseBranch: string; traceId?: string },
+    context?: {
+      repo: string;
+      branch: string;
+      baseBranch: string;
+      traceId?: string;
+      guard?: TicketDagDeps['guard'];
+    },
   ) => Map<string, Runtime>;
   createNotionClient?: () => NotionClient | null;
   fetchFn?: typeof fetch;
@@ -362,9 +368,23 @@ export async function productionDeps(
   // One trace id per ticket run: shared by every GKE pod and persisted on
   // runs/{runId} so factory-ui can link straight to Cloud Trace Explorer.
   const traceId = process.env['BOTY_TRACE_ID']?.trim() || generateTraceId();
+  // The guard is handed to the GKE runtimes so each pod reserves its own
+  // cost limit (min($0.25, what's left)) BEFORE the pod starts.
   const roleRuntimes = factories.createRoleRuntimes
-    ? factories.createRoleRuntimes(ticketId, { repo, branch, baseBranch, traceId })
-    : createTicketRoleRuntimes(ticketId, { repo, branch, baseBranch, traceId });
+    ? factories.createRoleRuntimes(ticketId, {
+        repo,
+        branch,
+        baseBranch,
+        traceId,
+        guard: guardDeps.guard,
+      })
+    : createTicketRoleRuntimes(ticketId, {
+        repo,
+        branch,
+        baseBranch,
+        traceId,
+        guard: guardDeps.guard,
+      });
   return {
     guard: guardDeps.guard,
     nextCall: guardDeps.nextCall,

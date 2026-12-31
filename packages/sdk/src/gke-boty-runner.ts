@@ -9,6 +9,7 @@
 import { randomBytes } from 'crypto';
 import * as https from 'https';
 import { DEFAULT_TELEMETRY_ENDPOINT } from './otel-trace.js';
+import { DEFAULT_POD_MAX_COST_USD, priceModelCall, type HfSpendGuard } from './hf-spend.js';
 import {
   RuntimeCallError,
   type CompletionRequest,
@@ -304,7 +305,13 @@ export function buildBotyJobManifest(
   if (req.model !== undefined) runConfig['model'] = req.model;
   if (req.baseUrl !== undefined) runConfig['base_url'] = req.baseUrl;
   if (req.maxTurns !== undefined) runConfig['max_turns'] = req.maxTurns;
-  if (req.maxCostUsd !== undefined) runConfig['max_cost_usd'] = req.maxCostUsd;
+  // A pod must NEVER start without a cost limit: refuse to build the manifest.
+  if (req.maxCostUsd === undefined || !Number.isFinite(req.maxCostUsd) || req.maxCostUsd <= 0) {
+    throw new Error(
+      `Refusing to build GKE Job '${jobName}': max_cost_usd is required (got ${String(req.maxCostUsd)})`,
+    );
+  }
+  runConfig['max_cost_usd'] = req.maxCostUsd;
 
   const labels: Record<string, string> = {
     'app.kubernetes.io/name': 'boty-kernel',
@@ -962,6 +969,10 @@ export interface GkeBotyRuntimeOptions {
   branch?: string;
   baseBranch?: string;
   githubSecretName?: string;
+  /** Spend guard used to reserve the pod's cost limit up front. */
+  guard?: HfSpendGuard;
+  /** Per-pod cost ceiling (default $0.25, further limited by what's left). */
+  podMaxCostUsd?: number;
 }
 
 /**
@@ -982,6 +993,8 @@ export class GkeBotyRuntime implements Runtime {
   private readonly githubSecretName?: string;
   private readonly traceId?: string;
   private readonly runId?: string;
+  private readonly guard?: HfSpendGuard;
+  private readonly podMaxCostUsd: number;
 
   constructor(options: GkeBotyRuntimeOptions) {
     this.runner = options.runner;
@@ -999,6 +1012,8 @@ export class GkeBotyRuntime implements Runtime {
     }
     if (options.traceId !== undefined) this.traceId = options.traceId;
     if (options.runId !== undefined) this.runId = options.runId;
+    if (options.guard !== undefined) this.guard = options.guard;
+    this.podMaxCostUsd = options.podMaxCostUsd ?? DEFAULT_POD_MAX_COST_USD;
   }
 
   getName(): string {
@@ -1015,22 +1030,70 @@ export class GkeBotyRuntime implements Runtime {
       this.providerSuffix && !this.model.endsWith(this.providerSuffix)
         ? this.model + this.providerSuffix
         : this.model;
-    const result = await this.runner.runJob({
-      ticketId: this.ticketId,
-      role: this.role,
-      task,
-      model: modelWithProvider,
-      ...(this.baseUrl !== undefined ? { baseUrl: this.baseUrl } : {}),
-      ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
-      ...(this.repo !== undefined ? { repo: this.repo } : {}),
-      ...(this.branch !== undefined ? { branch: this.branch } : {}),
-      ...(this.baseBranch !== undefined ? { baseBranch: this.baseBranch } : {}),
-      ...(this.githubSecretName !== undefined
-        ? { githubSecretName: this.githubSecretName }
-        : {}),
-      ...(this.traceId !== undefined ? { traceId: this.traceId } : {}),
-      ...(this.runId !== undefined ? { runId: this.runId } : {}),
-    });
+    const runId = this.runId ?? this.ticketId;
+    const callId = request.callId ?? `${runId}:${this.role}:1`;
+
+    // Reserve the pod's cost limit up front, BEFORE the pod starts:
+    // maxCostUsd = min($0.25, what's left under the monthly HF cap).
+    let maxCostUsd = this.podMaxCostUsd;
+    if (this.guard) {
+      const decision = await this.guard.reservePodCap({
+        callId,
+        runId,
+        model: this.model,
+        podCapUsd: this.podMaxCostUsd,
+      });
+      if (!decision.allowed) {
+        throw new RuntimeCallError(
+          `Refusing to start GKE pod for ${callId}: monthly HF cap reached ` +
+            `(monthToDateUsd=${decision.monthToDateUsd}, capUsd=${decision.capUsd})`,
+        );
+      }
+      maxCostUsd = decision.maxCostUsd;
+    }
+
+    let result: GkeBotyJobResult;
+    try {
+      result = await this.runner.runJob({
+        ticketId: this.ticketId,
+        role: this.role,
+        task,
+        model: modelWithProvider,
+        maxCostUsd,
+        ...(this.baseUrl !== undefined ? { baseUrl: this.baseUrl } : {}),
+        ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
+        ...(this.repo !== undefined ? { repo: this.repo } : {}),
+        ...(this.branch !== undefined ? { branch: this.branch } : {}),
+        ...(this.baseBranch !== undefined ? { baseBranch: this.baseBranch } : {}),
+        ...(this.githubSecretName !== undefined
+          ? { githubSecretName: this.githubSecretName }
+          : {}),
+        ...(this.traceId !== undefined ? { traceId: this.traceId } : {}),
+        ...(this.runId !== undefined ? { runId: this.runId } : {}),
+      });
+    } catch (err) {
+      // The pod never ran (e.g. Kubernetes rejected the Job): release the hold.
+      if (this.guard) await this.guard.releaseCall(callId).catch(() => undefined);
+      throw err;
+    }
+
+    // Settle actual cost and release the unused reservation, on success AND failure.
+    if (this.guard) {
+      if (result.usageKnown) {
+        const actualCostUsd = priceModelCall(this.model, {
+          inputTokens: result.usage.promptTokens,
+          outputTokens: result.usage.completionTokens,
+          cachedInputTokens: result.usage.cachedTokens ?? 0,
+        });
+        await this.guard
+          .settlePodCall({ callId, costUsd: actualCostUsd })
+          .catch(() => undefined);
+      } else {
+        await this.guard
+          .markCallUsageUnknown(callId, `gke_job_${result.status}_without_meter`)
+          .catch(() => undefined);
+      }
+    }
 
     if (result.status !== 'succeeded') {
       const message =

@@ -248,11 +248,11 @@ export class DagExecutor {
       return;
     }
 
-    const agent = this.createAgent(runtime, node);
     const spend = this.config.hfSpend;
-    
+
     for (let attempt = 1; attempt <= node.budget.maxAttempts; attempt++) {
       const callId = spend ? `${spend.runId}:${node.id}:${attempt.toString()}` : '';
+      const agent = this.createAgent(runtime, node, callId);
       let reserved = false;
       if (spend) {
         const tokens = spend.nextCall ?? spend.guard.defaultTokens();
@@ -409,7 +409,10 @@ export class DagExecutor {
       inputTokens: usage.promptTokens,
       outputTokens: usage.completionTokens,
       cachedInputTokens: usage.cachedTokens ?? 0,
+      ...(usage.hfCostUsd !== undefined ? { hfCostUsd: usage.hfCostUsd } : {}),
     });
+    const cacheHitRate =
+      usage.promptTokens === 0 ? 0 : (usage.cachedTokens ?? 0) / usage.promptTokens;
     await this.postEvent(events, control, {
       timestamp: Date.now(),
       type: 'model_call',
@@ -422,11 +425,13 @@ export class DagExecutor {
         outputTokens: usage.completionTokens,
         cachedInputTokens: usage.cachedTokens ?? 0,
         usd: finished.costUsd,
+        ...(usage.hfCostUsd !== undefined ? { hfCostUsd: usage.hfCostUsd } : {}),
+        cacheHitRate,
       },
     });
   }
 
-  private createAgent(runtime: Runtime, _node: DagNode): DagAgent {
+  private createAgent(runtime: Runtime, _node: DagNode, callId: string): DagAgent {
     return {
       run: async (task: string, fileScope: string[], inputs: string[]): Promise<{
         success: boolean;
@@ -448,6 +453,7 @@ export class DagExecutor {
           messages: [
             { role: 'user' as const, content: userContent },
           ],
+          ...(callId.length > 0 ? { callId } : {}),
         };
         
         const response = await runtime.complete(request);
