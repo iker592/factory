@@ -6,6 +6,18 @@
  *
  * Production deps persist runs/{runId} + events to Firestore and upload
  * node results to gs://iker-factory-transcripts (or GCS_BUCKET).
+ *
+ * Verification wiring (fail-closed):
+ * - `verifyCi` is wired into the DAG runner so AFTER each DAG attempt finishes
+ *   (builder -> verifier -> reviewer) and BEFORE `passed` is ever written, the
+ *   PR is created/reused via ensureGitHubPullRequest, the FRESH final head SHA
+ *   is re-fetched from GitHub, and waitForCiChecks must be green on that exact
+ *   SHA over all 6 REQUIRED_CI_CHECKS. A missing/empty GITHUB_TOKEN fails the
+ *   gate closed ('Missing GITHUB_TOKEN: cannot verify GitHub CI checks'), so
+ *   the run is finalized as `failed`, NEVER `passed`.
+ * - `verifyLocal` (the real local CI commands) is wired in `local` execution
+ *   mode; in `gke` mode the pod runs remotely and the mandatory GitHub CI gate
+ *   covers every real CI job. Both modes enforce the repair loop + spend cap.
  */
 
 import {
@@ -18,12 +30,18 @@ import {
   createTicketRoleRuntimes,
   defaultTicketDag,
   ensureGitHubPullRequest,
+  readBotyExecutionMode,
+  resolvePullRequestHeadSha,
   resolveTicketRepo,
+  runLocalVerification,
   runTicketDag,
   ticketBranchName,
+  waitForCiChecks,
 } from '@factory/sdk';
 import type {
+  CheckGateOutcome,
   EventSink,
+  LocalVerifyResult,
   NotionClient,
   Runtime,
   RunStore,
@@ -45,6 +63,12 @@ export interface ProductionStorageFactories {
   ) => Map<string, Runtime>;
   createNotionClient?: () => NotionClient | null;
   fetchFn?: typeof fetch;
+  /** Injectable local CI verifier (real CI commands judged by exit codes). */
+  createVerifyLocal?: () => (() => Promise<LocalVerifyResult>) | undefined;
+  /** Injectable GitHub CI gate factory (PR + fresh head SHA + check-runs gate). */
+  createVerifyCi?: () =>
+    | ((ticketId: string, onPrUrl?: (prUrl: string) => void) => Promise<CheckGateOutcome>)
+    | undefined;
 }
 
 function resolveNotionClient(factories: ProductionStorageFactories = {}): NotionClient | null {
@@ -91,13 +115,188 @@ function buildPrBody(ticketId: string, title: string, summary: string): string {
   return lines.join('\n');
 }
 
+/**
+ * Build the production GitHub CI gate hook for runTicketDag.
+ *
+ * Runs AFTER the builder finishes (inside the DAG repair loop, before any
+ * `passed` write): creates or reuses the PR, ALWAYS re-fetches the PR's
+ * current head.sha from GET /repos/{owner}/{repo}/pulls/{prNumber} so a stale
+ * pre-build SHA is never checked, then waits for all REQUIRED_CI_CHECKS to go
+ * green on that exact fresh SHA.
+ *
+ * Fail-closed: a missing/empty GITHUB_TOKEN returns NOT passed with a clear
+ * reason, so the run can never be recorded as `passed` without verified CI.
+ */
+function buildVerifyCi(
+  ticketId: string,
+  resolved: TicketDagDeps,
+  factories: ProductionStorageFactories,
+): (id: string, onPrUrl?: (prUrl: string) => void) => Promise<CheckGateOutcome> {
+  return async (id: string, onPrUrl?: (prUrl: string) => void): Promise<CheckGateOutcome> => {
+    const githubToken = process.env['GITHUB_TOKEN']?.trim();
+    if (!githubToken) {
+      // Fail closed: no token means CI cannot be verified, so this is NOT passed.
+      console.log(JSON.stringify({ ticketId: id, ciGate: { passed: false, reason: 'missing_github_token' } }));
+      return {
+        passed: false,
+        headSha: '',
+        stoppedReason: 'ci_failed',
+        missingChecks: [],
+        notPassedChecks: [],
+        codeReview: {
+          status: 'missing',
+          conclusion: null,
+          reviewPosted: false,
+          findings: ['Missing GITHUB_TOKEN: cannot verify GitHub CI checks'],
+          note: 'Missing GITHUB_TOKEN: cannot verify GitHub CI checks',
+        },
+      };
+    }
+    if (!resolved.repo || !resolved.branch) {
+      return {
+        passed: false,
+        headSha: '',
+        stoppedReason: 'ci_failed',
+        missingChecks: [],
+        notPassedChecks: [],
+        codeReview: {
+          status: 'missing',
+          conclusion: null,
+          reviewPosted: false,
+          findings: ['Missing repo/branch: cannot open a PR to verify GitHub CI checks'],
+          note: 'Missing repo/branch: cannot open a PR to verify GitHub CI checks',
+        },
+      };
+    }
+
+    const title = resolved.title?.trim() || `boty: ${id}`;
+    const summary = await readSummaryFromTranscripts(id, resolved.transcriptStore);
+    const pr = await ensureGitHubPullRequest({
+      repo: resolved.repo,
+      branch: resolved.branch,
+      ...(resolved.baseBranch !== undefined ? { baseBranch: resolved.baseBranch } : {}),
+      title,
+      body: buildPrBody(id, title, summary),
+      token: githubToken,
+      ...(factories.fetchFn !== undefined ? { fetchFn: factories.fetchFn } : {}),
+    });
+
+    if (pr.prUrl) {
+      // Surface the PR URL to runTicket so a successful result carries prUrl.
+      onPrUrl?.(pr.prUrl);
+      console.log(JSON.stringify({
+        ticketId: id,
+        prUrl: pr.prUrl,
+        prCreated: pr.created,
+        prReused: pr.reused,
+      }));
+      const notionClient = resolveNotionClient(factories);
+      if (notionClient) {
+        await notionClient.updateTicket(id, {
+          status: 'PR open',
+          pr: pr.prUrl,
+          runId: id,
+        });
+      }
+    }
+
+    if (pr.skippedReason !== undefined || pr.prNumber === undefined) {
+      // No PR could be opened (e.g. branch not pushed yet): CI cannot be
+      // verified, so this is NOT passed — feed it back to the builder.
+      return {
+        passed: false,
+        headSha: pr.headSha ?? '',
+        stoppedReason: 'ci_failed',
+        missingChecks: [],
+        notPassedChecks: [],
+        codeReview: {
+          status: 'missing',
+          conclusion: null,
+          reviewPosted: false,
+          findings: [`No pull request available (${pr.skippedReason ?? 'no_pr_number'}): cannot verify GitHub CI checks`],
+          note: `No pull request available (${pr.skippedReason ?? 'no_pr_number'})`,
+        },
+      };
+    }
+
+    // Always re-fetch the PR's CURRENT head SHA after the builder finished so
+    // a stale pre-build SHA is NEVER checked.
+    const headSha = await resolvePullRequestHeadSha(
+      resolved.repo,
+      pr.prNumber,
+      githubToken,
+      factories.fetchFn ?? globalThis.fetch,
+    );
+    // Polling knobs are injectable so tests can drive the CI gate without
+    // waiting on real 30s poll intervals; production defaults apply otherwise.
+    const ciPollIntervalMs = Number(process.env['BOTY_CI_POLL_INTERVAL_MS']);
+    const ciTimeoutMs = Number(process.env['BOTY_CI_TIMEOUT_MS']);
+    const gate = await waitForCiChecks({
+      repo: resolved.repo,
+      headSha,
+      prNumber: pr.prNumber,
+      token: githubToken,
+      ...(Number.isFinite(ciPollIntervalMs) && ciPollIntervalMs > 0 ? { pollIntervalMs: ciPollIntervalMs } : {}),
+      ...(Number.isFinite(ciTimeoutMs) && ciTimeoutMs > 0 ? { timeoutMs: ciTimeoutMs } : {}),
+      ...(factories.fetchFn !== undefined ? { fetchFn: factories.fetchFn } : {}),
+    });
+    console.log(JSON.stringify({
+      ticketId: id,
+      ciGate: {
+        passed: gate.passed,
+        headSha: gate.headSha,
+        ...(gate.passed ? {} : { stoppedReason: gate.stoppedReason }),
+        codeReview: gate.codeReview,
+      },
+    }));
+    return gate;
+  };
+}
+
 export async function runTicket(
   ticketId: string,
   deps?: TicketDagDeps,
   factories: ProductionStorageFactories = {},
 ): Promise<TicketRunResult> {
-  const resolved = deps ?? await productionDeps(ticketId, factories);
-  const result = await runTicketDag(ticketId, resolved);
+  const resolved = deps ?? (await productionDeps(ticketId, factories));
+
+  // Local verification is explicit: injected via factories or provided in deps.
+  // It never runs implicitly against an arbitrary repoPath. In `local`
+  // execution mode the real CI commands run here; in `gke` mode the pod runs
+  // remotely and the mandatory GitHub CI gate covers every real CI job.
+  const verifyLocal =
+    resolved.verifyLocal ??
+    factories.createVerifyLocal?.() ??
+    (readBotyExecutionMode() === 'local'
+      ? (): Promise<LocalVerifyResult> => runLocalVerification({ repoPath: resolved.repoPath })
+      : undefined);
+
+  // The GitHub CI gate runs INSIDE the DAG repair loop: after each DAG attempt
+  // finishes and BEFORE finalizeRun(..., 'passed') is ever written. It fails
+  // closed when GITHUB_TOKEN is missing, so a run is never recorded as passed
+  // before PR + GitHub CI checks are green on the fresh head SHA.
+  const injectedVerifyCi = factories.createVerifyCi?.();
+  const verifyCi =
+    resolved.verifyCi ??
+    (injectedVerifyCi !== undefined
+      ? (id: string, onPrUrl?: (prUrl: string) => void): Promise<CheckGateOutcome> =>
+          injectedVerifyCi(id, onPrUrl)
+      : buildVerifyCi(ticketId, resolved, factories));
+
+  // Capture the PR URL when the GitHub CI gate opens/reuses a PR so a
+  // successful run surfaces prUrl in its TicketRunResult.
+  let capturedPrUrl: string | undefined;
+  const onPrUrl = (prUrl: string): void => {
+    capturedPrUrl = prUrl;
+  };
+
+  const dagDeps: TicketDagDeps = {
+    ...resolved,
+    ...(verifyLocal !== undefined ? { verifyLocal } : {}),
+    verifyCi,
+    onPrUrl,
+  };
+  const result = await runTicketDag(ticketId, dagDeps);
   if (!result.started) {
     console.log(JSON.stringify({
       ticketId: result.ticketId,
@@ -120,40 +319,13 @@ export async function runTicket(
     return result;
   }
 
-  const githubToken = process.env['GITHUB_TOKEN']?.trim();
-  if (githubToken && resolved.repo && resolved.branch) {
-    const title = resolved.title?.trim() || `boty: ${ticketId}`;
-    const summary = await readSummaryFromTranscripts(ticketId, resolved.transcriptStore);
-    const pr = await ensureGitHubPullRequest({
-      repo: resolved.repo,
-      branch: resolved.branch,
-      ...(resolved.baseBranch !== undefined ? { baseBranch: resolved.baseBranch } : {}),
-      title,
-      body: buildPrBody(ticketId, title, summary),
-      token: githubToken,
-      ...(factories.fetchFn !== undefined ? { fetchFn: factories.fetchFn } : {}),
-    });
+  const prUrl = result.prUrl ?? capturedPrUrl;
+  return prUrl !== undefined ? { ...result, prUrl } : result;
+}
 
-    if (pr.prUrl) {
-      console.log(JSON.stringify({
-        ticketId: result.ticketId,
-        prUrl: pr.prUrl,
-        prCreated: pr.created,
-        prReused: pr.reused,
-      }));
-      const notionClient = resolveNotionClient(factories);
-      if (notionClient) {
-        await notionClient.updateTicket(ticketId, {
-          status: 'PR open',
-          pr: pr.prUrl,
-          runId: ticketId,
-        });
-      }
-      return { ...result, prUrl: pr.prUrl };
-    }
-  }
-
-  return result;
+/** True when the CLI should exit non-zero for this ticket result. */
+export function shouldExitNonZero(result: TicketRunResult): boolean {
+  return !result.started || result.success === false;
 }
 
 /**
@@ -205,11 +377,6 @@ export async function productionDeps(
     transcriptStore,
     runStore,
   };
-}
-
-/** True when the CLI should exit non-zero for this ticket result. */
-export function shouldExitNonZero(result: TicketRunResult): boolean {
-  return !result.started || result.success === false;
 }
 
 // CLI entry point

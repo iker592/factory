@@ -20,6 +20,7 @@ import { DagValidator } from '../packages/sdk/src/dag-validator.js';
 import { HfSpendGuard } from '../packages/sdk/src/hf-spend.js';
 import { DocumentSpendLedger, MemorySpendDb } from '../packages/sdk/src/spend-ledger.js';
 import { HF_PRICES } from '../packages/sdk/src/hf-prices.js';
+import { REQUIRED_CI_CHECKS } from '../packages/sdk/src/verify-gate.js';
 import { productionDeps, runTicket } from '../packages/cli/src/run-ticket.js';
 import type { BoardEvent, EventSink, StreamChunk, TranscriptStore } from '../packages/sdk/src/storage.js';
 import type { RunStore, RunSummaryDoc } from '../packages/sdk/src/storage-gcp.js';
@@ -523,8 +524,13 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
       ...originalEnv,
       BOTY_EXECUTION_MODE: 'gke',
       GKE_CLUSTER_ENDPOINT: 'https://gke.test.local',
+      // The fail-closed GitHub CI gate requires a token; the mocked fetchFn
+      // below serves the PR + check-runs responses so no live API is called.
+      GITHUB_TOKEN: 'ghp_fake_token',
       BOARD_PATH: join(testDir, 'board.jsonl'),
       REPO_PATH: testDir,
+      // No Notion in tests: productionDeps must not hit the real API.
+      NOTION_TOKEN: '',
     };
 
     const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -550,6 +556,42 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
       }
       if (method === 'GET' && url.includes('/pods/pod-ok/log')) {
         return Promise.resolve(textResponse(sampleKernelLogs()));
+      }
+      // GitHub CI gate mocks: branch exists, no open PR yet, PR created on
+      // HEAD_SHA, fresh head SHA resolves to HEAD_SHA, all six checks green.
+      if (method === 'GET' && url.includes('/compare/main...boty/ticket-ticket-gke-e2e')) {
+        return Promise.resolve(jsonResponse({ ahead_by: 1 }));
+      }
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (method === 'POST' && url === 'https://api.github.com/repos/iker592/factory/pulls') {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              html_url: 'https://github.com/iker592/factory/pull/78',
+              number: 78,
+              head: { sha: 'abc123def456' },
+            },
+            201,
+          ),
+        );
+      }
+      if (method === 'GET' && url.includes('/pulls/78')) {
+        return Promise.resolve(jsonResponse({ head: { sha: 'abc123def456' } }));
+      }
+      if (method === 'GET' && url.includes('/commits/abc123def456/check-runs')) {
+        const checkRuns = REQUIRED_CI_CHECKS.map((name, index) => ({
+          id: 1000 + index,
+          name,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-actions' },
+          check_suite: { id: 100 },
+          started_at: '2026-12-22T00:00:00Z',
+          completed_at: '2026-12-22T00:05:00Z',
+        }));
+        return Promise.resolve(jsonResponse({ check_runs: checkRuns }));
       }
       return Promise.resolve(textResponse('not found', 404));
     });
@@ -603,8 +645,15 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
           createTicketRoleRuntimes(id, { executionMode: 'gke', gkeRunner }),
       });
 
-      const result = await runTicket('ticket-gke-e2e', deps);
-      expect(result).toEqual({ started: true, ticketId: 'ticket-gke-e2e', success: true });
+      // Route the fail-closed GitHub CI gate through the mocked fetchFn too.
+      const result = await runTicket('ticket-gke-e2e', deps, { fetchFn: fetchFn as unknown as typeof fetch });
+      // The PR is opened after the build, so a successful result carries its URL.
+      expect(result).toEqual({
+        started: true,
+        ticketId: 'ticket-gke-e2e',
+        success: true,
+        prUrl: 'https://github.com/iker592/factory/pull/78',
+      });
       expect(runs.get('ticket-gke-e2e')?.status).toBe('passed');
       expect(transcripts.has('ticket-gke-e2e/builder')).toBe(true);
       expect(transcripts.has('ticket-gke-e2e/verifier')).toBe(true);
