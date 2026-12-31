@@ -32,6 +32,13 @@ describe('pinned HF prices', () => {
           outputPerMillion: 0.27,
           cachedInputPerMillion: 0.0025,
         },
+        'deepseek-ai/DeepSeek-V4.1-Flash-1214': {
+          provider: 'together',
+          precision: 'fp8',
+          inputPerMillion: 0.075,
+          outputPerMillion: 0.3,
+          cachedInputPerMillion: 0.0015,
+        },
       },
     });
   });
@@ -42,6 +49,8 @@ describe('pinned HF prices', () => {
     expect(priceModelCall('Qwen/Qwen4-35B-A3B', tokens)).toBeCloseTo(0.00174, 10);
     // DeepSeek: 20000 * 0.045 / 1e6 + 1500 * 0.27 / 1e6 = 0.001305
     expect(priceModelCall('deepseek-ai/DeepSeek-V4.1-Flash-1017', tokens)).toBeCloseTo(0.001305, 10);
+    // DeepSeek-1214 (together): 20000 * 0.075 / 1e6 + 1500 * 0.30 / 1e6 = 0.00195
+    expect(priceModelCall('deepseek-ai/DeepSeek-V4.1-Flash-1214', tokens)).toBeCloseTo(0.00195, 10);
   });
 
   it('prices one million uncached Qwen input tokens at $0.06', () => {

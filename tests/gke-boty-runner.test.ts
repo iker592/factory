@@ -494,7 +494,7 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     expect(runtimes.get('reviewer')).toBeInstanceOf(GkeBotyRuntime);
     expect(runtimes.get('builder')?.getName()).toBe('gke-boty');
     // getModel() stays un-suffixed so HfSpendGuard priceModelCall() matches HF_PRICES.models
-    expect(runtimes.get('builder')?.getModel()).toBe('Qwen/Qwen4-35B-A3B');
+    expect(runtimes.get('builder')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
     expect(runtimes.get('reviewer')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
 
     await runtimes.get('builder')?.complete({ messages: [{ role: 'user', content: 'build' }] });
@@ -504,7 +504,7 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     const builderCfg = JSON.parse(builderEnv.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
       model?: string;
     };
-    expect(builderCfg.model).toBe('Qwen/Qwen4-35B-A3B:primeintellect');
+    expect(builderCfg.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214:together');
     expect(builderEnv.find(e => e.name === 'BOTY_REPO')?.value).toBe('iker592/factory');
     expect(builderEnv.find(e => e.name === 'BOTY_BRANCH')?.value).toBe('boty/ticket-ticket-gke');
 

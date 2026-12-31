@@ -22,7 +22,7 @@ class FakeCLIRuntime implements Runtime {
   }
 
   getModel(): string {
-    return `deepseek-ai/DeepSeek-V4.1-Flash-1017`;
+    return `deepseek-ai/DeepSeek-V4.1-Flash-1214:together`;
   }
 
   complete(_request: CompletionRequest): Promise<CompletionResponse> {

@@ -48,6 +48,10 @@ def test_cost_calculation_with_and_without_provider_suffix() -> None:
     expected_ds = 0.8 * 0.045 + 0.2 * 0.0025 + 0.5 * 0.27
     assert abs(ds - expected_ds) < 1e-12
 
+    ds_1214 = calculate_cost_usd("deepseek-ai/DeepSeek-V4.1-Flash-1214:together", usage)
+    expected_ds_1214 = 0.8 * 0.075 + 0.2 * 0.0015 + 0.5 * 0.30
+    assert abs(ds_1214 - expected_ds_1214) < 1e-12
+
 
 def test_unknown_model_and_custom_override() -> None:
     usage = TokenUsage(input_tokens=100_000, cached_tokens=0, output_tokens=50_000)
