@@ -156,6 +156,11 @@ export interface GkeBotyJobResult {
   /** Structured warnings the kernel surfaced (e.g. failed OTLP export). */
   warnings?: string[];
   error?: string;
+  /**
+   * Why usage is unknown when `usageKnown` is false (e.g. `k8s_delete_failed`
+   * when the Job could not be confirmed gone, so partial usage was NOT settled).
+   */
+  usageUnknownReason?: string;
 }
 
 export interface K8sEnvVar {
@@ -277,6 +282,21 @@ export interface ParsedBotyLogs {
  * network errors) is ambiguous — the Job may exist and may already be spending.
  */
 const DEFINITE_CREATE_FAILURE_STATUSES = new Set([400, 401, 403, 404, 422]);
+
+/** Result of trying to delete a Job and confirm it is really gone. */
+export type JobCleanupState = 'gone' | 'k8s_delete_failed' | 'job_cleanup_unconfirmed';
+
+/**
+ * The real DAG node budget (ms) carried by an abort signal, when the caller
+ * aborted us on its own node budget timeout. `undefined` otherwise.
+ */
+export function abortBudgetMsOf(signal?: AbortSignal): number | undefined {
+  const reason: unknown = signal?.reason;
+  if (reason instanceof RuntimeCallError && reason.budgetMs !== undefined) {
+    return reason.budgetMs;
+  }
+  return undefined;
+}
 
 /** A non-2xx response from `POST /jobs`, carrying the HTTP status. */
 export class K8sCreateJobError extends Error {
@@ -935,6 +955,22 @@ export class GkeBotyRunner {
     return JSON.parse(text) as K8sJobResponse;
   }
 
+  /**
+   * True when the Job is confirmed gone: GET returns 404, or the Job has
+   * terminated (succeeded/failed). Used by spend reconcile so a reservation is
+   * never settled or released while its pod may still be alive.
+   */
+  async isJobGone(jobName: string): Promise<boolean> {
+    try {
+      const job = await this.getJob(jobName);
+      const classification = classifyJobStatus(job);
+      return classification.state !== 'running';
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return message.includes('(404)');
+    }
+  }
+
   async deleteJob(jobName: string): Promise<void> {
     const ns = encodeURIComponent(this.config.namespace);
     const name = encodeURIComponent(jobName);
@@ -1046,6 +1082,28 @@ export class GkeBotyRunner {
   }
 
   /**
+   * Delete the Job and confirm it is really gone: a successful DELETE, or a
+   * follow-up GET that returns 404. Returns `'k8s_delete_failed'` when the
+   * DELETE failed and the Job is still visible, and `'job_cleanup_unconfirmed'`
+   * when the follow-up GET failed for any other reason. Never throws.
+   */
+  private async deleteJobAndConfirmGone(jobName: string): Promise<JobCleanupState> {
+    try {
+      await this.deleteJob(jobName);
+      return 'gone';
+    } catch {
+      // Fall through: confirm via GET that the Job no longer exists.
+    }
+    try {
+      await this.getJob(jobName);
+      return 'k8s_delete_failed';
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return message.includes('(404)') ? 'gone' : 'job_cleanup_unconfirmed';
+    }
+  }
+
+  /**
    * After an ambiguous create error, make sure the Job is gone: delete it by
    * name, and if the delete itself fails, confirm via GET that it does not
    * exist (404). Never throws — the caller keeps the reservation either way.
@@ -1149,16 +1207,29 @@ export class GkeBotyRunner {
         usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
         usageKnown: false,
       };
+      let cleanup: JobCleanupState;
       try {
         const fetched = await this.readJobPodInfoAndLogs(jobName, this.config.logReadTimeoutMs);
         logs = fetched.logs;
         parsed = parseBotyKernelLogs(logs);
       } finally {
-        await this.deleteJob(jobName).catch(() => undefined);
+        cleanup = await this.deleteJobAndConfirmGone(jobName);
       }
+      // Partial usage may only be settled once the Job is CONFIRMED gone: a
+      // pod that is still alive keeps spending, so settling to the partial
+      // meter would under-count real spend.
+      const jobGone = cleanup === 'gone';
+      const usageKnown = jobGone && parsed.usageKnown;
+      // When the caller aborted us on its own DAG node budget, report THAT
+      // real budget (ms) instead of this runner's default timeout.
+      const abortBudgetMs = abortBudgetMsOf(signal);
+      const reportedTimeoutMs = aborted && abortBudgetMs !== undefined ? abortBudgetMs : timeoutMs;
       const reason = aborted
-        ? `GKE Job '${jobName}' was aborted after ${timeoutMs}ms and was cleaned up`
-        : `GKE Job '${jobName}' timed out after ${timeoutMs}ms and was cleaned up`;
+        ? `GKE Job '${jobName}' was aborted after ${reportedTimeoutMs}ms`
+        : `GKE Job '${jobName}' timed out after ${reportedTimeoutMs}ms`;
+      const cleanupNote = jobGone
+        ? ' and was cleaned up'
+        : ` and could NOT be confirmed gone (${cleanup}): the pod may still be running`;
       return {
         jobName,
         namespace: this.config.namespace,
@@ -1166,14 +1237,15 @@ export class GkeBotyRunner {
         output: parsed.output,
         logs,
         usage: parsed.usage,
-        usageKnown: parsed.usageKnown,
+        usageKnown,
+        ...(usageKnown ? {} : { usageUnknownReason: jobGone ? 'job_cleanup_unconfirmed' : cleanup }),
         ...(parsed.stopReason !== undefined ? { stopReason: parsed.stopReason } : {}),
         ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
         ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
         ...(parsed.hfCostUsd !== undefined ? { hfCostUsd: parsed.hfCostUsd } : {}),
         ...(parsed.callCosts !== undefined ? { callCosts: parsed.callCosts } : {}),
         ...(parsed.warnings !== undefined ? { warnings: parsed.warnings } : {}),
-        error: reason,
+        error: `${reason}${cleanupNote}`,
       };
     }
 
@@ -1392,7 +1464,10 @@ export class GkeBotyRuntime implements Runtime {
           .catch(() => undefined);
       } else {
         await this.guard
-          .markCallUsageUnknown(callId, `gke_job_${result.status}_without_meter`)
+          .markCallUsageUnknown(
+            callId,
+            result.usageUnknownReason ?? `gke_job_${result.status}_without_meter`,
+          )
           .catch(() => undefined);
       }
     }

@@ -559,10 +559,16 @@ export class DagExecutor {
     const promise = new Promise<never>((_, reject) => {
       handle = setTimeout(
         () => {
-          controller.abort(
-            new RuntimeCallError('Timeout', { usageUnknown: true, usageUnknownReason: 'node_timeout' }),
-          );
-          reject(new RuntimeCallError('Timeout', { usageUnknown: true, usageUnknownReason: 'node_timeout' }));
+          // Name the REAL node budget (ms) in the abort reason so a runtime
+          // that owns remote work reports the node's own timeout, not its
+          // default.
+          const reason = new RuntimeCallError(`Timeout after ${ms}ms`, {
+            usageUnknown: true,
+            usageUnknownReason: 'node_timeout',
+            budgetMs: ms,
+          });
+          controller.abort(reason);
+          reject(reason);
         },
         ms,
       );

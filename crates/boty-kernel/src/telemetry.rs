@@ -40,6 +40,12 @@ const TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(60);
 const TOKEN_FETCH_ATTEMPTS: usize = 3;
 /// First backoff between metadata token fetch attempts (doubles each retry).
 const TOKEN_FETCH_BACKOFF: Duration = Duration::from_millis(150);
+/// ONE shared budget for a whole token fetch/refresh, retries included: the
+/// retry loop can never sum to more than this.
+const TOKEN_FETCH_DEADLINE: Duration = Duration::from_secs(2);
+/// How long a failed token fetch is remembered, so every span export does not
+/// hammer the metadata server again.
+const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(20);
 /// Fallback lifetime when the metadata server omits `expires_in`.
 const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -685,7 +691,7 @@ fn is_google_telemetry(endpoint: &str) -> bool {
 
 /// Fetch an OAuth2 access token from the GCE metadata server (Workload
 /// Identity). Never reads key files; returns `None` on any failure.
-async fn fetch_access_token_once() -> Option<(String, Duration)> {
+async fn fetch_access_token_once(url: &str) -> Option<(String, Duration)> {
     let client = reqwest::Client::builder()
         .timeout(NETWORK_TIMEOUT)
         .connect_timeout(NETWORK_TIMEOUT)
@@ -693,7 +699,7 @@ async fn fetch_access_token_once() -> Option<(String, Duration)> {
         .ok()?;
     let fut = async {
         let resp = client
-            .get(METADATA_TOKEN_URL)
+            .get(url)
             .header("Metadata-Flavor", "Google")
             .send()
             .await
@@ -720,23 +726,37 @@ async fn fetch_access_token_once() -> Option<(String, Duration)> {
         .flatten()
 }
 
-/// Fetch a metadata token, retrying with a short exponential backoff.
+/// Fetch a metadata token from `url`, retrying with a short exponential
+/// backoff — all under ONE shared [`TOKEN_FETCH_DEADLINE`] budget, so the
+/// retries can never sum to more than 2 seconds.
 ///
 /// A one-shot fetch at startup is what produced the OTLP 403s: the metadata
 /// server is briefly unavailable right after pod start, and a token that was
 /// never obtained was frozen into the exporter headers for the whole run.
+pub async fn fetch_access_token_from(url: &str) -> Option<(String, Duration)> {
+    let retry = async {
+        let mut backoff = TOKEN_FETCH_BACKOFF;
+        for attempt in 0..TOKEN_FETCH_ATTEMPTS {
+            if let Some(token) = fetch_access_token_once(url).await {
+                return Some(token);
+            }
+            if attempt + 1 < TOKEN_FETCH_ATTEMPTS {
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+        }
+        None
+    };
+    tokio::time::timeout(TOKEN_FETCH_DEADLINE, retry)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Fetch a metadata token from the GCE metadata server under the shared
+/// 2-second deadline.
 async fn fetch_access_token() -> Option<(String, Duration)> {
-    let mut backoff = TOKEN_FETCH_BACKOFF;
-    for attempt in 0..TOKEN_FETCH_ATTEMPTS {
-        if let Some(token) = fetch_access_token_once().await {
-            return Some(token);
-        }
-        if attempt + 1 < TOKEN_FETCH_ATTEMPTS {
-            tokio::time::sleep(backoff).await;
-            backoff *= 2;
-        }
-    }
-    None
+    fetch_access_token_from(METADATA_TOKEN_URL).await
 }
 
 /// A cached metadata token plus the instant it stops being usable.
@@ -753,13 +773,39 @@ impl CachedToken {
 }
 
 /// Shared, refreshable metadata-token cache.
-#[derive(Debug, Clone, Default)]
-struct TokenCache {
+///
+/// A failed fetch is remembered for [`TOKEN_FAILURE_COOLDOWN`] so every span
+/// export does not hammer the metadata server again.
+#[derive(Debug, Clone)]
+pub struct TokenCache {
     inner: Arc<Mutex<Option<CachedToken>>>,
+    failure_until: Arc<Mutex<Option<Instant>>>,
+    metadata_url: String,
+}
+
+impl Default for TokenCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TokenCache {
-    fn current(&self) -> Option<String> {
+    /// A cache that fetches tokens from the GCE metadata server.
+    pub fn new() -> Self {
+        Self::with_metadata_url(METADATA_TOKEN_URL)
+    }
+
+    /// A cache that fetches tokens from an explicit metadata URL (tests).
+    pub fn with_metadata_url(url: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+            failure_until: Arc::new(Mutex::new(None)),
+            metadata_url: url.into(),
+        }
+    }
+
+    /// The currently cached, still-usable token, if any.
+    pub fn current(&self) -> Option<String> {
         let guard = self.inner.lock().ok()?;
         guard
             .as_ref()
@@ -774,15 +820,40 @@ impl TokenCache {
                 expires_at: Instant::now() + lifetime,
             });
         }
+        if let Ok(mut guard) = self.failure_until.lock() {
+            *guard = None;
+        }
+    }
+
+    /// True while a recent token fetch failure is still cooling down.
+    fn in_failure_cooldown(&self) -> bool {
+        self.failure_until
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_failure(&self) {
+        if let Ok(mut guard) = self.failure_until.lock() {
+            *guard = Some(Instant::now() + TOKEN_FAILURE_COOLDOWN);
+        }
     }
 
     /// Return a usable token, refreshing from the metadata server when the
-    /// cached one is missing or near expiry.
-    async fn get_or_refresh(&self) -> Option<String> {
+    /// cached one is missing or near expiry. A failed fetch is cached briefly
+    /// so repeated exports do not re-hit the metadata endpoint.
+    pub async fn get_or_refresh(&self) -> Option<String> {
         if let Some(token) = self.current() {
             return Some(token);
         }
-        let (token, lifetime) = fetch_access_token().await?;
+        if self.in_failure_cooldown() {
+            return None;
+        }
+        let Some((token, lifetime)) = fetch_access_token_from(&self.metadata_url).await else {
+            self.record_failure();
+            return None;
+        };
         self.store(token.clone(), lifetime);
         Some(token)
     }

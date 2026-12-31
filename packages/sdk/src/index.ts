@@ -59,6 +59,7 @@ export {
   priceModelCall,
   readHfMonthlyCapUsd,
   utcMonthId,
+  previousUtcMonthId,
   wouldPassCap,
 } from './hf-spend.js';
 export {
@@ -142,7 +143,7 @@ export type {
   VerifyCheckSpanInput,
   ExportVerifyCheckSpansOptions,
 } from './otel-trace.js';
-export { createFirestoreSpendLedger } from './spend-firestore.js';
+export { createFirestoreSpendLedger, createFirestoreSpendLedgerFromClient } from './spend-firestore.js';
 export {
   FirestoreEventSink,
   FirestoreRunStore,
@@ -155,7 +156,8 @@ export {
 export type { RunStore, RunSummaryDoc, RunStatus } from './storage-gcp.js';
 export type { BoardEvent as StorageBoardEvent, EventSink, TranscriptStore, StreamChunk } from './storage.js';
 export type { PricedCall, SpendDecision, ModelCallEvent, ModelCallEventData } from './hf-spend.js';
-export type { CostSource } from './spend-ledger.js';
+export type { CostSource, UnknownReservation, ReconcileResult } from './spend-ledger.js';
+export { MIN_RECONCILE_AGE_MS } from './spend-ledger.js';
 export type {
   TicketRunDeps,
   TicketDagDeps,

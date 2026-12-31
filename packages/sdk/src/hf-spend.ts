@@ -28,6 +28,12 @@ export function utcMonthId(date: Date): string {
   return `${year}-${month}`;
 }
 
+/** The UTC month before `date`'s month (`2027-01` -> `2026-12`). */
+export function previousUtcMonthId(date: Date): string {
+  const prev = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1));
+  return utcMonthId(prev);
+}
+
 export function readHfMonthlyCapUsd(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env['HF_MONTHLY_CAP_USD'];
   if (raw === undefined || raw.trim() === '') return DEFAULT_HF_MONTHLY_CAP_USD;
@@ -386,12 +392,18 @@ export class HfSpendGuard {
    * Reconcile reservations left `usageUnknown` (e.g. a timed-out DAG node) so
    * they are never held against the monthly cap forever: settle them when a
    * usage/cost resolver knows the real cost, otherwise release them once the
-   * month is closed or the reservation is older than `maxAgeMs`.
+   * reservation is at least `maxAgeMs` old (never less than
+   * `MIN_RECONCILE_AGE_MS`, 20 minutes) AND the Job is confirmed gone.
+   *
+   * A closed month is NOT by itself a reason to release.
    */
   async reconcileUnknownReservations(input: {
     /** Month to reconcile; defaults to the current month. */
     month?: string;
-    /** Calls older than this are released even in an open month. */
+    /**
+     * Calls at least this old may be released. Defaults to
+     * `MIN_RECONCILE_AGE_MS`; anything smaller is rejected.
+     */
     maxAgeMs?: number;
     /** Explicit call ids to inspect; defaults to enumerating the month. */
     callIds?: string[];
@@ -399,7 +411,12 @@ export class HfSpendGuard {
     resolveCostUsd?: (
       call: UnknownReservation,
     ) => Promise<number | undefined> | number | undefined;
-  } = {}): Promise<ReconcileResult> {
+    /**
+     * Confirms the K8s Job behind a reservation is really gone. Required:
+     * while it returns false nothing is settled or released.
+     */
+    isJobGone: (call: UnknownReservation) => Promise<boolean> | boolean;
+  }): Promise<ReconcileResult> {
     const now = this.now();
     const month = input.month ?? utcMonthId(now);
     return this.ledger.reconcileUnknownReservations({
@@ -409,6 +426,7 @@ export class HfSpendGuard {
       ...(input.maxAgeMs !== undefined ? { maxAgeMs: input.maxAgeMs } : {}),
       ...(input.callIds !== undefined ? { callIds: input.callIds } : {}),
       ...(input.resolveCostUsd !== undefined ? { resolveCostUsd: input.resolveCostUsd } : {}),
+      isJobGone: input.isJobGone,
       updatedAt: now.toISOString(),
     });
   }

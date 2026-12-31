@@ -22,6 +22,7 @@
 
 import {
   DagValidator,
+  MIN_RECONCILE_AGE_MS,
   RealNotionClient,
   buildTicketDagFromTicket,
   createCloudStorageTranscriptStore,
@@ -31,12 +32,14 @@ import {
   defaultTicketDag,
   ensureGitHubPullRequest,
   generateTraceId,
+  previousUtcMonthId,
   readBotyExecutionMode,
   resolvePullRequestHeadSha,
   resolveTicketRepo,
   runLocalVerification,
   runTicketDag,
   ticketBranchName,
+  utcMonthId,
   waitForCiChecks,
 } from '@factory/sdk';
 import type {
@@ -49,6 +52,7 @@ import type {
   TicketDagDeps,
   TicketRunResult,
   TranscriptStore,
+  UnknownReservation,
 } from '@factory/sdk';
 
 export interface ProductionStorageFactories {
@@ -336,6 +340,58 @@ export function shouldExitNonZero(result: TicketRunResult): boolean {
 }
 
 /**
+ * A pod can never outlive its Job's `activeDeadlineSeconds` (900s) plus a 30s
+ * grace, so a reservation older than that is necessarily past its deadline.
+ */
+const POD_MAX_LIFETIME_MS = 900_000 + 30_000;
+
+/**
+ * Confirm a `usageUnknown` reservation's K8s Job is really gone before
+ * reconcile may settle or release it. A reservation past the pod's maximum
+ * lifetime is confirmed gone; a younger one is never confirmed here, so
+ * reconcile leaves it untouched (its pod may still be alive and spending).
+ */
+export function buildJobGoneCheck(now: Date): (call: UnknownReservation) => boolean {
+  return (call: UnknownReservation): boolean => {
+    const tsMs = call.ts === undefined ? Number.NaN : Date.parse(call.ts);
+    if (!Number.isFinite(tsMs)) return false;
+    return now.getTime() - tsMs >= POD_MAX_LIFETIME_MS;
+  };
+}
+
+/**
+ * Reconcile `usageUnknown` reservations for the current AND previous month at
+ * startup, so a timed-out pod's hold is never stuck against the cap forever
+ * (including across a year boundary: 2027-01 -> 2026-12).
+ *
+ * Never throws: a reconcile failure must not stop a ticket run.
+ */
+export async function reconcileSpendAtStartup(
+  guard: TicketDagDeps['guard'],
+  now: Date = new Date(),
+): Promise<void> {
+  const months = [utcMonthId(now), previousUtcMonthId(now)];
+  for (const month of months) {
+    try {
+      const result = await guard.reconcileUnknownReservations({
+        month,
+        maxAgeMs: MIN_RECONCILE_AGE_MS,
+        isJobGone: buildJobGoneCheck(now),
+      });
+      if (result.settled.length > 0 || result.released.length > 0) {
+        console.log(JSON.stringify({ type: 'spend_reconcile', month, ...result }));
+      }
+    } catch (err) {
+      console.error(JSON.stringify({
+        type: 'spend_reconcile_failed',
+        month,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }
+}
+
+/**
  * Build production TicketDagDeps: Firestore runs + events, GCS transcripts.
  * Factories are injectable for unit tests (no live GCP).
  */
@@ -350,6 +406,10 @@ export async function productionDeps(
   const { eventSink, runStore } = await createPersistence();
   const transcriptStore = await createTranscripts();
   const guardDeps = await createGuard(eventSink);
+
+  // Reconcile usageUnknown holds for the current and previous month so a
+  // timed-out pod's reservation is never stuck against the cap forever.
+  await reconcileSpendAtStartup(guardDeps.guard);
 
   const notionClient = resolveNotionClient(factories);
   const ticket = notionClient ? await notionClient.getTicket(ticketId) : null;

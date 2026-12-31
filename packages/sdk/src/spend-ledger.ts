@@ -86,6 +86,14 @@ export interface ReconcileResult {
   skipped: string[];
 }
 
+/**
+ * Strict minimum age before a `usageUnknown` reservation may be released:
+ * max pod lifetime (`activeDeadlineSeconds` 900s) + 30s grace + margin.
+ * A younger reservation may still belong to a live pod, so it is never
+ * released and any smaller `maxAgeMs` is rejected.
+ */
+export const MIN_RECONCILE_AGE_MS = 20 * 60 * 1000;
+
 function readNumber(data: Record<string, unknown> | undefined, key: string): number {
   if (!data) return 0;
   const value = data[key];
@@ -369,20 +377,34 @@ export class DocumentSpendLedger {
    * they must never be held against the monthly cap forever.
    *
    * For each `state === 'reserved'` + `usageUnknown === true` call in `month`:
+   *  - the Job must be CONFIRMED gone (`isJobGone` returns true). While the Job
+   *    may still be alive the reservation is left untouched — neither settled
+   *    nor released;
    *  - when `resolveCostUsd` returns a known cost, settle the call at that cost
    *    (`state: 'settled'`, `reconciled: true`) and adjust the month total by
    *    `costUsd - reservedUsd`;
-   *  - otherwise, when the month is closed (`month < currentMonth`) or the call
-   *    is older than `maxAgeMs`, release the reservation (delete the call and
-   *    subtract `reservedUsd` from the month total, clamped at >= 0);
+   *  - otherwise, when the call is at least `maxAgeMs` old (which is never less
+   *    than `MIN_RECONCILE_AGE_MS`, 20 minutes), release the reservation
+   *    (delete the call and subtract `reservedUsd` from the month total,
+   *    clamped at >= 0);
    *  - otherwise leave it alone: the call may still be running.
+   *
+   * A closed month is NOT by itself a reason to release: the same age and
+   * job-gone checks apply.
    */
   async reconcileUnknownReservations(input: {
     month: string;
-    /** The month that is currently open (`YYYY-MM`); anything older is closed. */
+    /**
+     * The month that is currently open (`YYYY-MM`). Informational only: month
+     * close alone never releases a reservation.
+     */
     currentMonth: string;
     now: Date;
-    /** Calls whose `ts` is older than this are released even in an open month. */
+    /**
+     * Calls whose `ts` is at least this old may be released. Defaults to
+     * `MIN_RECONCILE_AGE_MS`; anything smaller (including negative, 0, NaN or
+     * non-finite) is rejected.
+     */
     maxAgeMs?: number;
     /** Explicit call ids to inspect; defaults to enumerating the month. */
     callIds?: string[];
@@ -390,16 +412,35 @@ export class DocumentSpendLedger {
     resolveCostUsd?: (
       call: UnknownReservation,
     ) => Promise<number | undefined> | number | undefined;
+    /**
+     * Confirms the K8s Job behind a reservation is really gone (GET 404, or the
+     * Job is past its deadline / terminated). Required: without confirmation
+     * nothing is settled or released.
+     */
+    isJobGone: (call: UnknownReservation) => Promise<boolean> | boolean;
     updatedAt: string;
   }): Promise<ReconcileResult> {
+    const maxAgeMs = input.maxAgeMs ?? MIN_RECONCILE_AGE_MS;
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs < MIN_RECONCILE_AGE_MS) {
+      throw new Error(
+        `maxAgeMs must be a finite number >= ${MIN_RECONCILE_AGE_MS}ms ` +
+          `(MIN_RECONCILE_AGE_MS, 20 minutes); got ${String(input.maxAgeMs)}`,
+      );
+    }
     const callIds = input.callIds ?? (await this.listCallIds(input.month));
     const result: ReconcileResult = { settled: [], released: [], skipped: [] };
-    const monthClosed = input.month < input.currentMonth;
     const nowMs = input.now.getTime();
 
     for (const callId of callIds) {
       const call = await this.readUnknownReservation(input.month, callId);
       if (call === undefined) {
+        result.skipped.push(callId);
+        continue;
+      }
+      // Never touch a reservation whose Job may still be alive: a live pod is
+      // still spending, so settling or releasing would under-count real spend.
+      const jobGone = await input.isJobGone(call);
+      if (!jobGone) {
         result.skipped.push(callId);
         continue;
       }
@@ -416,11 +457,8 @@ export class DocumentSpendLedger {
         continue;
       }
       const tsMs = call.ts === undefined ? Number.NaN : Date.parse(call.ts);
-      const tooOld =
-        input.maxAgeMs !== undefined &&
-        Number.isFinite(tsMs) &&
-        nowMs - tsMs > input.maxAgeMs;
-      if (monthClosed || tooOld) {
+      const oldEnough = Number.isFinite(tsMs) && nowMs - tsMs >= maxAgeMs;
+      if (oldEnough) {
         const released = await this.releaseUnknownReservation(
           input.month,
           callId,
@@ -435,9 +473,18 @@ export class DocumentSpendLedger {
     return result;
   }
 
-  /** Enumerate the call ids stored under `spend/{month}/calls`. */
+  /**
+   * Enumerate the call ids stored under `spend/{month}/calls`.
+   *
+   * Throws when the backend cannot enumerate them: silently returning `[]`
+   * would make reconcile dead code in production.
+   */
   async listCallIds(month: string): Promise<string[]> {
-    if (this.db.listCallIds === undefined) return [];
+    if (this.db.listCallIds === undefined) {
+      throw new Error(
+        'SpendDb cannot list call ids: listCallIds(month) is required to reconcile usageUnknown reservations',
+      );
+    }
     return this.db.listCallIds(month);
   }
 
