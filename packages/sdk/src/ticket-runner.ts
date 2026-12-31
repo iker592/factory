@@ -370,6 +370,9 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
   const maxRepairAttempts = deps.maxRepairAttempts ?? 2;
   let currentDag = deps.dag;
   let gatePrUrl: string | undefined;
+  // Every local verify check span and GitHub CI check span is accumulated
+  // across the whole run and exported ONCE at the end (bounded total time).
+  const pendingChecks: VerifyCheckSpanInput[] = [];
 
   try {
   for (let repairAttempt = 0; ; repairAttempt += 1) {
@@ -395,7 +398,7 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
         ? await runLocalVerification({ repoPath: deps.repoPath })
         : null;
     if (local !== null) {
-      await exportVerifyChecks(traceId, ticketId, local.results.map(result => ({
+      pendingChecks.push(...local.results.map(result => ({
         name: result.command,
         conclusion: result.exitCode === 0 ? 'passed' : 'failed',
         detail: `${result.stdout}\n${result.stderr}`,
@@ -426,7 +429,7 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
         gatePrUrl = prUrl;
         deps.onPrUrl?.(prUrl);
       });
-      await exportVerifyChecks(traceId, ticketId, ciGateChecks(gate));
+      pendingChecks.push(...ciGateChecks(gate));
       if (!gate.passed) {
         if (gate.stoppedReason === 'ci_timeout') {
           await finalizeRun(deps.runStore, ticketId, 'failed');
@@ -459,6 +462,8 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     return { started: true, ticketId, success: true, ...(gatePrUrl !== undefined ? { prUrl: gatePrUrl } : {}) };
   }
   } finally {
+    // ONE export at the end of the run, on both pass and fail paths.
+    await exportVerifyChecks(traceId, ticketId, pendingChecks);
     await deps.guard.releaseCall(`admit:${ticketId}`);
   }
 }

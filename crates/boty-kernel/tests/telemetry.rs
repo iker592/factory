@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 use boty_kernel::config::RunConfig;
 use boty_kernel::kernel::Kernel;
 use boty_kernel::telemetry::{
-    redact_secrets, trim_head_bytes, trim_tail_bytes, RunTrace, Telemetry, MAX_PROMPT_BYTES,
-    MAX_TOOL_TAIL_BYTES,
+    redact_secrets, resolve_endpoint, trim_head_bytes, trim_tail_bytes, RedactingSpanExporter,
+    RunTrace, Telemetry, DEFAULT_TELEMETRY_ENDPOINT, MAX_PROMPT_BYTES, MAX_TOOL_TAIL_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,9 +57,11 @@ fn test_provider() -> (TracerProvider, InMemorySpanExporter) {
             "service.name",
             "boty-kernel",
         )]))
-        .with_simple_exporter(SharedInMemoryExporter {
+        // Every test provider funnels through the SAME redaction choke point
+        // production uses, so a leak can never hide behind a test-only path.
+        .with_simple_exporter(RedactingSpanExporter::new(SharedInMemoryExporter {
             inner: exporter.clone(),
-        })
+        }))
         .build();
     (provider, exporter)
 }
@@ -105,6 +107,58 @@ async fn spawn_mock_llm(chunks: Vec<Vec<String>>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock llm");
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/v1")
+}
+
+/// Mock LLM that always answers with `status` (e.g. 500) and a body.
+async fn spawn_failing_mock_llm(status: u16, body: &'static str) -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            (axum::http::StatusCode::from_u16(status).unwrap(), body).into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind failing mock llm");
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/v1")
+}
+
+/// Mock LLM that sleeps `delay` before streaming `chunks` (real durations).
+async fn spawn_slow_mock_llm(chunks: Vec<Vec<String>>, delay: Duration) -> String {
+    let state = Arc::new(Mutex::new((0usize, chunks)));
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(_body): Json<Value>| {
+                let state = Arc::clone(&state);
+                async move {
+                    tokio::time::sleep(delay).await;
+                    let payload = {
+                        let mut guard = state.lock().unwrap();
+                        let idx = guard.0;
+                        guard.0 += 1;
+                        guard.1.get(idx).cloned().unwrap_or_default()
+                    };
+                    let stream = futures_util::stream::iter(payload.into_iter().map(|c| {
+                        Ok::<SseEvent, std::convert::Infallible>(SseEvent::default().data(c))
+                    }));
+                    Sse::new(stream).into_response() as Response
+                }
+            }),
+        )
+        .with_state(());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow mock llm");
     let addr: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -221,6 +275,56 @@ fn redact_secrets_covers_all_required_patterns() {
     assert!(out.matches("[REDACTED]").count() >= 10);
 }
 
+#[test]
+fn redact_secrets_covers_escaped_json_and_underscore_prefixed_tokens() {
+    // Edge case 1: double-serialized JSON, quotes escaped with backslashes.
+    let escaped_json = r#"escaped JSON: "{\"password\": \"escapedPasswordValue123\"}""#;
+    let out = redact_secrets(escaped_json);
+    assert!(
+        !out.contains("escapedPasswordValue123"),
+        "escaped JSON secret leaked: {out}"
+    );
+    assert!(out.contains("[REDACTED]"), "expected redaction in {out}");
+
+    // Edge case 2: a known token prefix attached after an underscore.
+    let prefixed = "prefix_hf_attachedTokenValue123456789";
+    let out = redact_secrets(prefixed);
+    assert!(
+        !out.contains("attachedTokenValue123456789"),
+        "underscore-prefixed token leaked: {out}"
+    );
+    assert!(out.contains("[REDACTED]"), "expected redaction in {out}");
+
+    // Every known prefix must survive a preceding identifier character.
+    for token in [
+        "prefix_github_pat_attachedPatValue123456",
+        "prefix_ghp_attachedGhpValue123456",
+        "prefix_gho_attachedGhoValue123456",
+        "prefix_hf_attachedHfValue123456",
+        "prefix_secret_attachedSecretValue123456",
+        "prefix_ntn_attachedNtnValue123456",
+        "prefix_sk-attachedSkValue123456",
+    ] {
+        let out = redact_secrets(token);
+        assert!(
+            !out.contains("attached"),
+            "underscore-prefixed token leaked: {out}"
+        );
+        assert!(out.contains("[REDACTED]"), "expected redaction in {out}");
+    }
+
+    // Short payloads after a prefix must not be redacted (normal English words).
+    for word in [
+        "disk-space",
+        "risk-free",
+        "secret_sauce",
+        "hf_ok",
+        "ghp_abc",
+    ] {
+        assert_eq!(redact_secrets(word), word, "over-redacted: {word}");
+    }
+}
+
 #[tokio::test]
 async fn exported_spans_never_contain_secrets() {
     let command = "echo ghp_FakeToken123456; echo hf_FakeHfSecret987 >&2; \
@@ -277,6 +381,147 @@ async fn exported_spans_never_contain_secrets() {
         }
     }
     assert!(saw_redacted, "expected [REDACTED] in exported attributes");
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Structural redaction: exact env-var values + every attribute
+// ---------------------------------------------------------------------------
+
+const ENV_SECRETS: &[(&str, &str)] = &[
+    ("HF_TOKEN", "hf_EnvHfTokenValue123456"),
+    ("NOTION_TOKEN", "ntn_EnvNotionTokenValue987654"),
+    ("FACTORY_GITHUB_TOKEN", "ghp_EnvFactoryGithubToken555"),
+    ("BOTY_EXTRA_SECRET", "EnvExtraSecretValue777"),
+];
+
+/// Every string carried by a `SpanData`, flattened for leak scanning.
+fn span_strings(span: &SpanData) -> Vec<String> {
+    let mut out = vec![span.name.to_string()];
+    for kv in &span.attributes {
+        out.push(kv.value.to_string());
+    }
+    for event in span.events.events.iter() {
+        out.push(event.name.to_string());
+        for kv in &event.attributes {
+            out.push(kv.value.to_string());
+        }
+    }
+    if let opentelemetry::trace::Status::Error { description } = &span.status {
+        out.push(description.to_string());
+    }
+    out
+}
+
+#[tokio::test]
+async fn env_secret_values_and_patterns_never_reach_any_exported_span() {
+    for (name, value) in ENV_SECRETS {
+        std::env::set_var(name, value);
+    }
+    let hf = ENV_SECRETS[0].1;
+    let notion = ENV_SECRETS[1].1;
+    let gh = ENV_SECRETS[2].1;
+    let extra = ENV_SECRETS[3].1;
+
+    let command = format!(
+        "echo {hf}; echo {notion} >&2; echo {gh}; echo {extra}; \
+         echo ghp_PatternToken111; echo hf_PatternHf222; echo sk-PatternKey333; \
+         echo secret_PatternNotion444; echo ntn_PatternNotion555; echo Bearer PatternJwt666"
+    );
+    let final_text = format!(
+        "done {hf} {notion} {gh} {extra} ghp_PatternToken111 hf_PatternHf222 \
+         sk-PatternKey333 secret_PatternNotion444 ntn_PatternNotion555 Bearer PatternJwt666"
+    );
+    let base_url = spawn_mock_llm(vec![
+        tool_call_chunks("call_1", &command),
+        text_chunks(&final_text),
+    ])
+    .await;
+
+    let (provider, exporter) = test_provider();
+    let telemetry = Telemetry::from_provider(provider);
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let task = format!(
+        "Use {hf} and {notion} and {gh} and {extra} plus ghp_PatternToken111 \
+         hf_PatternHf222 sk-PatternKey333 secret_PatternNotion444 ntn_PatternNotion555 \
+         Bearer PatternJwt666 to do the thing."
+    );
+
+    let kernel = Kernel::new().with_telemetry(telemetry);
+    kernel
+        .run_task(
+            "sess-env-redact",
+            &session_dir,
+            &workdir,
+            &run_config(base_url),
+            &task,
+            CancellationToken::new(),
+            |_ev| {},
+        )
+        .await
+        .expect("run should succeed");
+
+    // Root attributes `ticket.id` / `run.id` and `check.name` carry secrets
+    // too: they must be redacted at export, never passed through.
+    let (provider2, exporter2) = test_provider();
+    let telemetry2 = Telemetry::from_provider(provider2);
+    let trace = RunTrace::start(
+        telemetry2.clone(),
+        boty_kernel::telemetry::resolve_trace_id(),
+        vec![
+            opentelemetry::KeyValue::new("ticket.id", format!("ticket-{gh}")),
+            opentelemetry::KeyValue::new("run.id", format!("run-{hf}")),
+        ],
+    );
+    trace.record_verify_check_span(&format!("check-{notion}"), "success");
+    trace.end("completed");
+
+    let mut spans = exporter.get_finished_spans().expect("finished spans");
+    spans.extend(exporter2.get_finished_spans().expect("finished spans"));
+    assert!(!spans.is_empty(), "expected exported spans");
+
+    let forbidden = [
+        hf,
+        notion,
+        gh,
+        extra,
+        "ghp_PatternToken111",
+        "hf_PatternHf222",
+        "sk-PatternKey333",
+        "secret_PatternNotion444",
+        "ntn_PatternNotion555",
+        "PatternJwt666",
+    ];
+    for span in &spans {
+        for text in span_strings(span) {
+            for secret in forbidden {
+                assert!(
+                    !text.contains(secret),
+                    "secret {secret} leaked in span {}: {text}",
+                    span.name
+                );
+            }
+        }
+    }
+
+    // The check name was redacted, not dropped.
+    let check = spans
+        .iter()
+        .find(|s| s.name == "boty.verify_check")
+        .expect("verify_check span");
+    let name = attr_str(check, "check.name").expect("check.name");
+    assert!(
+        name.contains("[REDACTED]"),
+        "check.name not redacted: {name}"
+    );
+
+    for (name, _) in ENV_SECRETS {
+        std::env::remove_var(name);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -578,4 +823,249 @@ async fn unreachable_endpoint_does_not_fail_or_hang_the_run() {
 #[tokio::test]
 async fn missing_endpoint_does_not_fail_or_hang_the_run() {
     run_with_endpoint(None).await;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Failed model calls get a span with error status
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn failed_model_call_exports_span_with_error_status() {
+    let base_url = spawn_failing_mock_llm(500, "boom: ghp_FakeToken123456").await;
+
+    let (provider, exporter) = test_provider();
+    let telemetry = Telemetry::from_provider(provider);
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let kernel = Kernel::new().with_telemetry(telemetry);
+    let err = kernel
+        .run_task(
+            "sess-failed-model",
+            &session_dir,
+            &workdir,
+            &run_config(base_url),
+            "do the thing",
+            CancellationToken::new(),
+            |_ev| {},
+        )
+        .await
+        .expect_err("HTTP 500 must fail the run");
+    assert!(err.to_string().contains("500"), "unexpected error: {err}");
+
+    let spans = exporter.get_finished_spans().expect("finished spans");
+    let model = spans
+        .iter()
+        .find(|s| s.name == "boty.model_call")
+        .expect("failed model call must still export a boty.model_call span");
+    match &model.status {
+        opentelemetry::trace::Status::Error { description } => {
+            assert!(
+                description.contains("500"),
+                "error description lost: {description}"
+            );
+            assert!(
+                !description.contains("ghp_FakeToken123456"),
+                "secret leaked in status description: {description}"
+            );
+        }
+        other => panic!("expected Status::Error, got {other:?}"),
+    }
+    assert_eq!(
+        attr_str(model, "gen_ai.request.model").as_deref(),
+        Some("Qwen/Qwen4-35B-A3B:primeintellect")
+    );
+    assert!(attr(model, "boty.latency_ms").is_some());
+    let prompt = attr_str(model, "boty.prompt").expect("boty.prompt");
+    assert!(prompt.len() <= MAX_PROMPT_BYTES);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Spans start BEFORE the call: real durations, not ~0 ms
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn model_and_tool_spans_have_real_durations() {
+    let base_url = spawn_slow_mock_llm(
+        vec![
+            tool_call_chunks("call_1", "sleep 0.05"),
+            text_chunks("all done"),
+        ],
+        Duration::from_millis(40),
+    )
+    .await;
+
+    let (provider, exporter) = test_provider();
+    let telemetry = Telemetry::from_provider(provider);
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let kernel = Kernel::new().with_telemetry(telemetry);
+    kernel
+        .run_task(
+            "sess-durations",
+            &session_dir,
+            &workdir,
+            &run_config(base_url),
+            "sleep a bit",
+            CancellationToken::new(),
+            |_ev| {},
+        )
+        .await
+        .expect("run should succeed");
+
+    let spans = exporter.get_finished_spans().expect("finished spans");
+    let duration = |name: &str| -> Duration {
+        let span = spans
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing span {name}"));
+        span.end_time
+            .duration_since(span.start_time)
+            .expect("end after start")
+    };
+
+    let model = duration("boty.model_call");
+    assert!(
+        model >= Duration::from_millis(25),
+        "boty.model_call duration too small: {model:?}"
+    );
+    let tool = duration("boty.tool_call");
+    assert!(
+        tool >= Duration::from_millis(25),
+        "boty.tool_call duration too small: {tool:?}"
+    );
+    let turn = duration("boty.turn");
+    assert!(
+        turn >= Duration::from_millis(25),
+        "boty.turn duration too small: {turn:?}"
+    );
+    let root = duration("boty.ticket_run");
+    assert!(
+        root >= Duration::from_millis(25),
+        "boty.ticket_run duration too small: {root:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. The resource is redacted too (single choke point covers it)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct ResourceCapturingExporter {
+    resource: Arc<Mutex<Option<Resource>>>,
+}
+
+impl SpanExporter for ResourceCapturingExporter {
+    fn export(
+        &mut self,
+        _batch: Vec<SpanData>,
+    ) -> futures_util::future::BoxFuture<'static, ExportResult> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        *self.resource.lock().unwrap() = Some(resource.clone());
+    }
+}
+
+#[test]
+fn resource_attributes_are_redacted_by_the_choke_point() {
+    let captured = ResourceCapturingExporter::default();
+    let mut exporter = RedactingSpanExporter::new(captured.clone());
+    exporter.set_resource(&Resource::new(vec![
+        opentelemetry::KeyValue::new("service.name", "boty-kernel"),
+        opentelemetry::KeyValue::new("boty.ticket_id", "ticket-ghp_FakeToken123456"),
+        opentelemetry::KeyValue::new("boty.run_id", "run-hf_FakeHfSecret987"),
+    ]));
+
+    let resource = captured.resource.lock().unwrap().clone().expect("resource");
+    let mut saw_redacted = false;
+    for (key, value) in resource.iter() {
+        let text = value.to_string();
+        assert!(
+            !text.contains("ghp_FakeToken123456") && !text.contains("hf_FakeHfSecret987"),
+            "secret leaked in resource attribute {}: {text}",
+            key.as_str()
+        );
+        if text.contains("[REDACTED]") {
+            saw_redacted = true;
+        }
+    }
+    assert!(saw_redacted, "expected [REDACTED] in resource attributes");
+}
+
+// ---------------------------------------------------------------------------
+// 8. Tracing is on by default when running in GCP
+// ---------------------------------------------------------------------------
+
+/// Serializes the env-mutating endpoint tests (process env is global).
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+const TRACE_ENV_KEYS: &[&str] = &[
+    "BOTY_TRACE_ENABLED",
+    "GCP_PROJECT_ID",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+];
+
+/// Snapshot the trace-related env vars, run `f`, then restore them exactly.
+fn with_trace_env<R>(set: &[(&str, &str)], f: impl FnOnce() -> R) -> R {
+    let saved: Vec<(&str, Option<String>)> = TRACE_ENV_KEYS
+        .iter()
+        .map(|k| (*k, std::env::var(k).ok()))
+        .collect();
+    for key in TRACE_ENV_KEYS {
+        std::env::remove_var(key);
+    }
+    for (key, value) in set {
+        std::env::set_var(key, value);
+    }
+    let out = f();
+    for (key, value) in saved {
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+    out
+}
+
+#[test]
+fn tracing_is_on_by_default_in_gcp_without_boty_trace_enabled() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Production-shaped env: GCP project present, BOTY_TRACE_ENABLED unset,
+    // no explicit OTLP endpoint.
+    let endpoint = with_trace_env(&[("GCP_PROJECT_ID", "fake-gcp-project")], resolve_endpoint);
+    assert_eq!(endpoint.as_deref(), Some(DEFAULT_TELEMETRY_ENDPOINT));
+}
+
+#[test]
+fn tracing_stays_off_when_boty_trace_enabled_is_false_even_in_gcp() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let endpoint = with_trace_env(
+        &[
+            ("GCP_PROJECT_ID", "fake-gcp-project"),
+            ("BOTY_TRACE_ENABLED", "false"),
+        ],
+        resolve_endpoint,
+    );
+    assert_eq!(endpoint, None);
+}
+
+#[test]
+fn tracing_stays_off_locally_without_a_gcp_project() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(with_trace_env(&[], resolve_endpoint), None);
+    // An empty GCP_PROJECT_ID is treated as unset.
+    assert_eq!(
+        with_trace_env(&[("GCP_PROJECT_ID", "   ")], resolve_endpoint),
+        None
+    );
 }

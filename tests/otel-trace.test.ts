@@ -5,6 +5,8 @@ import { tmpdir } from 'os';
 import { randomBytes } from 'crypto';
 import {
   DEFAULT_TELEMETRY_ENDPOINT,
+  DEFAULT_TIMEOUT_MS,
+  METADATA_TOKEN_URL,
   buildVerifyCheckOtlpPayload,
   exportVerifyCheckSpans,
   isValidTraceId,
@@ -187,6 +189,39 @@ describe('exportVerifyCheckSpans', () => {
     expect(redacted).toContain('[REDACTED]');
   });
 
+  it('redacts escaped JSON secret fields and underscore-prefixed tokens', () => {
+    // Edge case 1: double-serialized JSON, quotes escaped with backslashes.
+    const escapedJson = 'escaped JSON: "{\\"password\\": \\"escapedPasswordValue123\\"}"';
+    const escapedOut = redactSecrets(escapedJson);
+    expect(escapedOut).not.toContain('escapedPasswordValue123');
+    expect(escapedOut).toContain('[REDACTED]');
+
+    // Edge case 2: a known token prefix attached after an underscore.
+    const prefixedOut = redactSecrets('prefix_hf_attachedTokenValue123456789');
+    expect(prefixedOut).not.toContain('attachedTokenValue123456789');
+    expect(prefixedOut).toContain('[REDACTED]');
+
+    // Every known prefix must survive a preceding identifier character.
+    for (const token of [
+      'prefix_github_pat_attachedPatValue123456',
+      'prefix_ghp_attachedGhpValue123456',
+      'prefix_gho_attachedGhoValue123456',
+      'prefix_hf_attachedHfValue123456',
+      'prefix_secret_attachedSecretValue123456',
+      'prefix_ntn_attachedNtnValue123456',
+      'prefix_sk-attachedSkValue123456',
+    ]) {
+      const out = redactSecrets(token);
+      expect(out).not.toContain('attached');
+      expect(out).toContain('[REDACTED]');
+    }
+
+    // Short payloads after a prefix must not be redacted (normal English words).
+    for (const word of ['disk-space', 'risk-free', 'secret_sauce', 'hf_ok', 'ghp_abc']) {
+      expect(redactSecrets(word)).toBe(word);
+    }
+  });
+
   it('emits one span per check with check.name and check.conclusion', async () => {
     const bodies: Array<Record<string, unknown>> = [];
     const fetchFn = vi.fn((_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -311,5 +346,333 @@ describe('exportVerifyCheckSpans', () => {
       resourceSpans: Array<{ scopeSpans: Array<{ spans: unknown[] }> }>;
     }).resourceSpans[0]?.scopeSpans[0]?.spans;
     expect(spans).toHaveLength(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Structural redaction: exact env-var values + every exported string
+// ---------------------------------------------------------------------------
+
+const ENV_SECRETS: Array<[string, string]> = [
+  ['HF_TOKEN', 'hf_EnvHfTokenValue123456'],
+  ['NOTION_TOKEN', 'ntn_EnvNotionTokenValue987654'],
+  ['FACTORY_GITHUB_TOKEN', 'ghp_EnvFactoryGithubToken555'],
+  ['BOTY_EXTRA_SECRET', 'EnvExtraSecretValue777'],
+];
+
+const PATTERN_SECRETS = [
+  'ghp_PatternToken111',
+  'hf_PatternHf222',
+  'sk-PatternKey333',
+  'secret_PatternNotion444',
+  'ntn_PatternNotion555',
+  'PatternJwt666',
+];
+
+describe('structural redaction of exported spans', () => {
+  it('redacts env-var values and every pattern in ticketId, runId and check fields', async () => {
+    const originalEnv = process.env;
+    process.env = { ...originalEnv };
+    for (const [name, value] of ENV_SECRETS) process.env[name] = value;
+    try {
+      const [hf, notion, gh, extra] = ENV_SECRETS.map(([, v]) => v);
+      const bodies: string[] = [];
+      const fetchFn = vi.fn(
+        (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+          bodies.push(typeof init?.body === 'string' ? init.body : '');
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        },
+      );
+
+      const ok = await exportVerifyCheckSpans({
+        traceId: TRACE_ID,
+        ticketId: `ticket-${gh}-${hf}`,
+        runId: `run-${notion}-${extra}`,
+        projectId: 'iker-factory',
+        endpoint: 'https://telemetry.googleapis.com/v1/traces',
+        tokenProvider: () => Promise.resolve('fake-token'),
+        fetchFn,
+        checks: [
+          {
+            name: `check-${hf}-${PATTERN_SECRETS[0]}`,
+            conclusion: `conclusion-${notion}-${PATTERN_SECRETS[1]}`,
+            detail: `${extra} ${gh} ${PATTERN_SECRETS[2]} ${PATTERN_SECRETS[3]} ${PATTERN_SECRETS[4]} Bearer ${PATTERN_SECRETS[5]}`,
+          },
+        ],
+      });
+      expect(ok).toBe(true);
+      expect(bodies).toHaveLength(1);
+      const body = bodies[0] ?? '';
+
+      const forbidden = [...ENV_SECRETS.map(([, v]) => v), ...PATTERN_SECRETS];
+      for (const secret of forbidden) {
+        expect(body).not.toContain(secret);
+      }
+      expect(body).toContain('[REDACTED]');
+    } finally {
+      process.env = originalEnv;
+    }
+  });
+
+  it('redacts secrets in the payload built by buildVerifyCheckOtlpPayload', () => {
+    const originalEnv = process.env;
+    process.env = { ...originalEnv };
+    process.env['HF_TOKEN'] = 'hf_EnvHfTokenValue123456';
+    try {
+      const payload = buildVerifyCheckOtlpPayload({
+        traceId: TRACE_ID,
+        ticketId: 'ticket-hf_EnvHfTokenValue123456',
+        runId: 'run-ntn_EnvNotionTokenValue987654',
+        projectId: 'iker-factory',
+        checks: [
+          {
+            name: 'check-ghp_PatternToken111',
+            conclusion: 'passed',
+            detail: 'secret_PatternNotion444 ntn_PatternNotion555 Bearer PatternJwt666',
+          },
+        ],
+      });
+      const json = JSON.stringify(payload);
+      for (const secret of [
+        'hf_EnvHfTokenValue123456',
+        'ntn_EnvNotionTokenValue987654',
+        'ghp_PatternToken111',
+        'secret_PatternNotion444',
+        'ntn_PatternNotion555',
+        'PatternJwt666',
+      ]) {
+        expect(json).not.toContain(secret);
+      }
+    } finally {
+      process.env = originalEnv;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Production-shaped export: verify + CI spans, one POST, shared deadline
+// ---------------------------------------------------------------------------
+
+interface CapturedPost {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+function stubFetch(captured: CapturedPost[]): () => void {
+  const original = globalThis.fetch;
+  globalThis.fetch = vi.fn(
+    (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === METADATA_TOKEN_URL) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ access_token: 'fake-wi-token' }), { status: 200 }),
+        );
+      }
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>)) {
+        headers[k.toLowerCase()] = v;
+      }
+      captured.push({
+        url,
+        headers,
+        body: typeof init?.body === 'string' ? init.body : '',
+      });
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    },
+  );
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+describe('production-shaped trace export', () => {
+  it('POSTs verify and CI check spans to the Telemetry API with WI auth and project header', async () => {
+    const originalEnv = process.env;
+    process.env = { ...originalEnv };
+    delete process.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'];
+    delete process.env['OTEL_EXPORTER_OTLP_ENDPOINT'];
+    process.env['GCP_PROJECT_ID'] = 'iker-factory';
+    process.env['BOTY_TRACE_ENABLED'] = 'true';
+
+    const testDir = join(tmpdir(), `otel-prod-${randomBytes(4).toString('hex')}`);
+    await fs.mkdir(testDir, { recursive: true });
+    const captured: CapturedPost[] = [];
+    const restore = stubFetch(captured);
+    try {
+      const result = await runTicketDag('ticket-prod', {
+        guard: new HfSpendGuard(new DocumentSpendLedger(new MemorySpendDb()), { capUsd: 50 }),
+        nextCall: { model: QWEN, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0 },
+        dag: singleNodeDag(),
+        roleRuntimes: new Map([['builder', new OkRuntime()]]),
+        repoPath: testDir,
+        boardPath: join(testDir, 'board.jsonl'),
+        runStore: new MemoryRuns(),
+        traceId: TRACE_ID,
+        verifyLocal: () =>
+          Promise.resolve({
+            passed: true,
+            results: [{ command: 'npm run typecheck', exitCode: 0, stdout: 'ok', stderr: '' }],
+            failures: [],
+          }),
+        verifyCi: () =>
+          Promise.resolve({
+            passed: true,
+            headSha: 'abc123',
+            codeReview: { status: 'completed', conclusion: 'success', reviewPosted: true, findings: [] },
+          }),
+      });
+      expect(result).toEqual({ started: true, ticketId: 'ticket-prod', success: true });
+
+      // ONE export attempt at the end of the run, carrying verify + CI spans.
+      expect(captured).toHaveLength(1);
+      const post = captured[0] as CapturedPost;
+      expect(post.url).toBe(DEFAULT_TELEMETRY_ENDPOINT);
+      expect(post.headers['authorization']).toBe('Bearer fake-wi-token');
+      expect(post.headers['x-goog-user-project']).toBe('iker-factory');
+
+      const payload = JSON.parse(post.body) as {
+        resourceSpans: Array<{
+          scopeSpans: Array<{ spans: Array<{ name: string; attributes: Array<{ key: string; value: { stringValue: string } }> }> }>;
+        }>;
+      };
+      const spans = payload.resourceSpans[0]?.scopeSpans[0]?.spans ?? [];
+      const names = spans.map(s => s.attributes.find(a => a.key === 'check.name')?.value.stringValue);
+      expect(names).toContain('npm run typecheck');
+      expect(spans.length).toBeGreaterThan(1);
+      expect(spans.every(s => s.name === 'boty.verify_check')).toBe(true);
+    } finally {
+      restore();
+      process.env = originalEnv;
+      await fs.rm(testDir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults the export timeout to 2000 ms', () => {
+    expect(DEFAULT_TIMEOUT_MS).toBe(2000);
+  });
+
+  it('bounds a hanging collector AND a hanging metadata server by ONE shared deadline', async () => {
+    const hangingFetch = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit): Promise<Response> =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+
+    // Hanging collector only.
+    let started = Date.now();
+    await expect(
+      exportVerifyCheckSpans({
+        traceId: TRACE_ID,
+        endpoint: 'https://telemetry.googleapis.com/v1/traces',
+        tokenProvider: () => Promise.resolve('fake-token'),
+        fetchFn: hangingFetch,
+        timeoutMs: 150,
+        checks: [{ name: 'x', conclusion: 'passed' }],
+      }),
+    ).resolves.toBe(false);
+    expect(Date.now() - started).toBeLessThan(500);
+
+    // Hanging metadata server AND hanging collector: still ONE 150 ms budget.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = hangingFetch;
+    try {
+      started = Date.now();
+      await expect(
+        exportVerifyCheckSpans({
+          traceId: TRACE_ID,
+          endpoint: 'https://telemetry.googleapis.com/v1/traces',
+          fetchFn: hangingFetch,
+          timeoutMs: 150,
+          checks: [{ name: 'x', conclusion: 'passed' }],
+        }),
+      ).resolves.toBe(false);
+      expect(Date.now() - started).toBeLessThan(500);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('tracing on by default in GCP', () => {
+  const TRACE_ENV_KEYS = [
+    'BOTY_TRACE_ENABLED',
+    'GCP_PROJECT_ID',
+    'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+    'OTEL_EXPORTER_OTLP_ENDPOINT',
+  ];
+
+  /** Run `fn` with a clean trace env, then restore the original env exactly. */
+  async function withTraceEnv(
+    set: Record<string, string>,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const originalEnv = process.env;
+    process.env = { ...originalEnv };
+    for (const key of TRACE_ENV_KEYS) delete process.env[key];
+    for (const [key, value] of Object.entries(set)) process.env[key] = value;
+    try {
+      await fn();
+    } finally {
+      process.env = originalEnv;
+    }
+  }
+
+  it('exports to the default endpoint with GCP_PROJECT_ID set and BOTY_TRACE_ENABLED unset', async () => {
+    await withTraceEnv({ GCP_PROJECT_ID: 'fake-gcp-project' }, async () => {
+      const captured: CapturedPost[] = [];
+      const restore = stubFetch(captured);
+      try {
+        const ok = await exportVerifyCheckSpans({
+          traceId: TRACE_ID,
+          checks: [{ name: 'npm run typecheck', conclusion: 'passed' }],
+        });
+        expect(ok).toBe(true);
+        expect(captured).toHaveLength(1);
+        expect(captured[0]?.url).toBe(DEFAULT_TELEMETRY_ENDPOINT);
+        expect(captured[0]?.headers['x-goog-user-project']).toBe('fake-gcp-project');
+      } finally {
+        restore();
+      }
+    });
+  });
+
+  it('stays off when BOTY_TRACE_ENABLED=false even with GCP_PROJECT_ID set', async () => {
+    await withTraceEnv(
+      { GCP_PROJECT_ID: 'fake-gcp-project', BOTY_TRACE_ENABLED: 'false' },
+      async () => {
+        const captured: CapturedPost[] = [];
+        const restore = stubFetch(captured);
+        try {
+          const ok = await exportVerifyCheckSpans({
+            traceId: TRACE_ID,
+            checks: [{ name: 'npm run typecheck', conclusion: 'passed' }],
+          });
+          expect(ok).toBe(false);
+          expect(captured).toHaveLength(0);
+        } finally {
+          restore();
+        }
+      },
+    );
+  });
+
+  it('stays off locally when no GCP project is present', async () => {
+    await withTraceEnv({}, async () => {
+      const captured: CapturedPost[] = [];
+      const restore = stubFetch(captured);
+      try {
+        const ok = await exportVerifyCheckSpans({
+          traceId: TRACE_ID,
+          checks: [{ name: 'npm run typecheck', conclusion: 'passed' }],
+        });
+        expect(ok).toBe(false);
+        expect(captured).toHaveLength(0);
+      } finally {
+        restore();
+      }
+    });
   });
 });

@@ -7,12 +7,15 @@
 //! Everything here is fail-safe: a missing endpoint, an unreachable collector,
 //! or a metadata-server timeout must never fail or hang a run.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use opentelemetry::trace::{Span, SpanKind, TraceContextExt, TraceId, Tracer};
-use opentelemetry::{Context, KeyValue};
+use futures_util::future::BoxFuture;
+use opentelemetry::trace::{Span, SpanKind, Status, TraceContextExt, TraceId, Tracer};
+use opentelemetry::{Array, Context, KeyValue, Value};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::export::trace::{ExportResult, SpanData, SpanExporter};
 use opentelemetry_sdk::trace::{Sampler, Span as SdkSpan, TracerProvider};
 use opentelemetry_sdk::Resource;
 
@@ -33,13 +36,53 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 // Redaction
 // ---------------------------------------------------------------------------
 
-const TOKEN_PREFIXES: &[(&str, bool)] = &[
-    ("github_pat_", false),
-    ("ghp_", false),
-    ("gho_", false),
-    ("hf_", false),
-    ("sk-", true),
+/// `(prefix, allow_dash, min_payload_len)`.
+///
+/// `min_payload_len` is what keeps normal English words safe: a prefix only
+/// counts as a token when it is followed by a long, token-like payload.
+const TOKEN_PREFIXES: &[(&str, bool, usize)] = &[
+    ("github_pat_", false, 6),
+    ("ghp_", false, 6),
+    ("gho_", false, 6),
+    ("hf_", false, 6),
+    ("sk-", true, 8),
+    ("secret_", true, 8),
+    ("ntn_", true, 6),
 ];
+
+/// Env vars whose exact values are always redacted, whatever their name.
+const SECRET_ENV_NAMES: &[&str] = &[
+    "FACTORY_GITHUB_TOKEN",
+    "HF_TOKEN",
+    "NOTION_TOKEN",
+    "GITHUB_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "HF_API_KEY",
+    "FACTORY_API_KEY",
+    "OPENAI_API_KEY",
+];
+
+/// Any env var whose uppercase name contains one of these is treated as secret.
+const SECRET_ENV_MARKERS: &[&str] = &["TOKEN", "SECRET", "KEY", "PASSWORD", "AUTH", "CREDENTIAL"];
+
+/// Values shorter than this are ignored so normal words are never redacted.
+const MIN_SECRET_ENV_LEN: usize = 6;
+
+/// Snapshot of secret env-var values, longest first (so prefixes never win).
+fn secret_env_values() -> Vec<String> {
+    let mut values: Vec<String> = std::env::vars()
+        .filter(|(name, value)| {
+            let upper = name.to_ascii_uppercase();
+            let named = SECRET_ENV_NAMES.contains(&upper.as_str());
+            let marked = SECRET_ENV_MARKERS.iter().any(|m| upper.contains(m));
+            (named || marked) && value.len() >= MIN_SECRET_ENV_LEN
+        })
+        .map(|(_, value)| value)
+        .collect();
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
 
 const SECRET_KEY_NAMES: &[&str] = &[
     "token",
@@ -61,11 +104,12 @@ fn boundary_ok(bytes: &[u8], i: usize) -> bool {
     i == 0 || !is_ident_byte(bytes[i - 1])
 }
 
+/// Prefix tokens (`ghp_`, `hf_`, `ntn_`, ...) are distinctive enough that a
+/// preceding `-` (e.g. `ticket-ghp_...`) or `_` (e.g. `prefix_hf_...`) must
+/// still be redacted. Safety against normal English words comes from the
+/// per-prefix minimum payload length rather than from a word boundary.
 fn match_prefix_token(bytes: &[u8], i: usize) -> Option<usize> {
-    if !boundary_ok(bytes, i) {
-        return None;
-    }
-    for (prefix, allow_dash) in TOKEN_PREFIXES {
+    for (prefix, allow_dash, min_payload) in TOKEN_PREFIXES {
         let p = prefix.as_bytes();
         if bytes.len() >= i + p.len() && &bytes[i..i + p.len()] == p {
             let mut j = i + p.len();
@@ -76,7 +120,7 @@ fn match_prefix_token(bytes: &[u8], i: usize) -> Option<usize> {
             {
                 j += 1;
             }
-            if j > i + p.len() {
+            if j - (i + p.len()) >= *min_payload {
                 return Some(j);
             }
         }
@@ -170,23 +214,52 @@ fn match_kv(bytes: &[u8], i: usize) -> Option<(usize, usize, usize)> {
     Some((value_start, k, k))
 }
 
-/// Returns `(value_start, value_end, match_end)` for `"secret_key": "value"`.
+/// Returns `(value_start, value_end, match_end)` for `"secret_key": "value"`,
+/// and for double-serialized JSON where the quotes are backslash-escaped:
+/// `\"secret_key\": \"value\"`.
 fn match_json_secret(bytes: &[u8], i: usize) -> Option<(usize, usize, usize)> {
-    if bytes[i] != b'"' {
+    // A quote is either a bare `"` or an escaped `\"`.
+    let escaped = if bytes[i] == b'"' {
+        false
+    } else if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"') {
+        true
+    } else {
         return None;
-    }
-    let mut j = i + 1;
-    while j < bytes.len() && bytes[j] != b'"' {
-        j += 1;
-    }
-    if j >= bytes.len() {
-        return None;
-    }
-    let key = String::from_utf8_lossy(&bytes[i + 1..j]).to_ascii_lowercase();
+    };
+    let quote_len = if escaped { 2 } else { 1 };
+
+    // Closing quote of the key.
+    let key_start = i + quote_len;
+    let mut j = key_start;
+    let key_end = loop {
+        if j >= bytes.len() {
+            return None;
+        }
+        if escaped {
+            if bytes[j] == b'\\' && bytes.get(j + 1) == Some(&b'"') {
+                let end = j;
+                j += 2;
+                break end;
+            }
+            j += 1;
+        } else {
+            if bytes[j] == b'"' {
+                let end = j;
+                j += 1;
+                break end;
+            }
+            if bytes[j] == b'\\' {
+                j += 1;
+            }
+            j += 1;
+        }
+    };
+    let key = String::from_utf8_lossy(&bytes[key_start..key_end]).to_ascii_lowercase();
     if !SECRET_KEY_NAMES.contains(&key.as_str()) {
         return None;
     }
-    let mut k = j + 1;
+
+    let mut k = j;
     while k < bytes.len() && bytes[k].is_ascii_whitespace() {
         k += 1;
     }
@@ -197,25 +270,56 @@ fn match_json_secret(bytes: &[u8], i: usize) -> Option<(usize, usize, usize)> {
     while k < bytes.len() && bytes[k].is_ascii_whitespace() {
         k += 1;
     }
-    if k >= bytes.len() || bytes[k] != b'"' {
+    if escaped {
+        if !(bytes.get(k) == Some(&b'\\') && bytes.get(k + 1) == Some(&b'"')) {
+            return None;
+        }
+    } else if bytes.get(k) != Some(&b'"') {
         return None;
     }
-    let value_start = k + 1;
+
+    let value_start = k + quote_len;
     let mut m = value_start;
-    while m < bytes.len() && bytes[m] != b'"' {
-        if bytes[m] == b'\\' {
+    loop {
+        if m >= bytes.len() {
+            return None;
+        }
+        if escaped {
+            if bytes[m] == b'\\' && bytes.get(m + 1) == Some(&b'"') {
+                return Some((value_start, m, m + 2));
+            }
+            if bytes[m] == b'\\' {
+                m += 1;
+            }
+            m += 1;
+        } else {
+            if bytes[m] == b'"' {
+                return Some((value_start, m, m + 1));
+            }
+            if bytes[m] == b'\\' {
+                m += 1;
+            }
             m += 1;
         }
-        m += 1;
     }
-    if m >= bytes.len() {
-        return None;
-    }
-    Some((value_start, m, m + 1))
 }
 
 /// Redact credentials and secret-looking values from `input`.
+///
+/// Two layers, both applied to every exported string:
+/// 1. exact values of secret environment variables (longest first), and
+/// 2. token / KV / JSON secret patterns.
 pub fn redact_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    for secret in secret_env_values() {
+        if out.contains(&secret) {
+            out = out.replace(&secret, "[REDACTED]");
+        }
+    }
+    redact_patterns(&out)
+}
+
+fn redact_patterns(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -249,6 +353,116 @@ pub fn redact_secrets(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Single redaction choke point for exported spans
+// ---------------------------------------------------------------------------
+
+fn redact_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_secrets(s.as_str()).into()),
+        Value::Array(Array::String(items)) => Value::Array(Array::String(
+            items
+                .iter()
+                .map(|s| redact_secrets(s.as_str()).into())
+                .collect::<Vec<opentelemetry::StringValue>>(),
+        )),
+        other => other.clone(),
+    }
+}
+
+fn redact_attributes(attrs: &mut [KeyValue]) {
+    for kv in attrs.iter_mut() {
+        kv.value = redact_value(&kv.value);
+    }
+}
+
+fn redact_resource(resource: &Resource) -> Resource {
+    let attrs: Vec<KeyValue> = resource
+        .iter()
+        .map(|(k, v)| KeyValue::new(k.clone(), redact_value(v)))
+        .collect();
+    match resource.schema_url() {
+        Some(url) => Resource::from_schema_url(attrs, url.to_string()),
+        None => Resource::new(attrs),
+    }
+}
+
+/// Redact EVERY string carried by a `SpanData`: span name, every attribute
+/// (string and string-array), every event name/attribute, the status
+/// description and the instrumentation scope.
+///
+/// This is the ONE function every exporter must funnel through, so no
+/// attribute — present or future — can ever skip redaction.
+pub fn redact_span_data(mut span: SpanData) -> SpanData {
+    span.name = Cow::Owned(redact_secrets(span.name.as_ref()));
+    redact_attributes(&mut span.attributes);
+    for event in span.events.events.iter_mut() {
+        event.name = Cow::Owned(redact_secrets(event.name.as_ref()));
+        redact_attributes(&mut event.attributes);
+    }
+    for link in span.links.links.iter_mut() {
+        redact_attributes(&mut link.attributes);
+    }
+    if let Status::Error { description } = &span.status {
+        span.status = Status::Error {
+            description: Cow::Owned(redact_secrets(description.as_ref())),
+        };
+    }
+    let scope = &span.instrumentation_scope;
+    let mut builder = opentelemetry::InstrumentationScope::builder(scope.name().to_string());
+    if let Some(version) = scope.version() {
+        builder = builder.with_version(version.to_string());
+    }
+    if let Some(url) = scope.schema_url() {
+        builder = builder.with_schema_url(url.to_string());
+    }
+    let scope_attrs: Vec<KeyValue> = scope
+        .attributes()
+        .map(|kv| KeyValue::new(kv.key.clone(), redact_value(&kv.value)))
+        .collect();
+    if !scope_attrs.is_empty() {
+        builder = builder.with_attributes(scope_attrs);
+    }
+    span.instrumentation_scope = builder.build();
+    span
+}
+
+/// Redact a whole export batch through the single choke point.
+pub fn redact_span_batch(batch: Vec<SpanData>) -> Vec<SpanData> {
+    batch.into_iter().map(redact_span_data).collect()
+}
+
+/// Wraps ANY `SpanExporter` so every exported `SpanData` (and the resource)
+/// passes through `redact_span_data` before it leaves the process.
+#[derive(Debug)]
+pub struct RedactingSpanExporter<E: SpanExporter> {
+    inner: E,
+}
+
+impl<E: SpanExporter> RedactingSpanExporter<E> {
+    pub fn new(inner: E) -> Self {
+        Self { inner }
+    }
+}
+
+impl<E: SpanExporter> SpanExporter for RedactingSpanExporter<E> {
+    fn export(&mut self, batch: Vec<SpanData>) -> BoxFuture<'static, ExportResult> {
+        self.inner.export(redact_span_batch(batch))
+    }
+
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+
+    fn force_flush(&mut self) -> BoxFuture<'static, ExportResult> {
+        self.inner.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(&redact_resource(resource));
+    }
 }
 
 /// Keep at most `max_bytes` from the head of `s`, never splitting a UTF-8 char.
@@ -371,6 +585,21 @@ pub fn env_non_empty(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Is tracing enabled by the environment?
+///
+/// * `BOTY_TRACE_ENABLED` explicitly false (`false`/`0`/`no`/`off`) => OFF,
+///   even when a GCP project is present.
+/// * `BOTY_TRACE_ENABLED` explicitly true (`true`/`1`/`yes`/`on`) => ON.
+/// * `BOTY_TRACE_ENABLED` unset or empty AND `GCP_PROJECT_ID` set and
+///   non-empty => ON by default (we are running in GCP).
+/// * Otherwise => OFF, so local runs and tests never export.
+fn trace_enabled_by_env() -> bool {
+    match env_non_empty("BOTY_TRACE_ENABLED") {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
+        None => env_non_empty("GCP_PROJECT_ID").is_some(),
+    }
+}
+
 /// Resolve the OTLP traces endpoint from the environment.
 ///
 /// Returns `None` when tracing is disabled and no explicit OTLP endpoint is
@@ -386,10 +615,7 @@ pub fn resolve_endpoint() -> Option<String> {
         }
         return Some(format!("{base}/v1/traces"));
     }
-    let enabled = env_non_empty("BOTY_TRACE_ENABLED")
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
-        .unwrap_or(false);
-    if enabled {
+    if trace_enabled_by_env() {
         Some(DEFAULT_TELEMETRY_ENDPOINT.to_string())
     } else {
         None
@@ -560,7 +786,7 @@ async fn build_provider(endpoint: &str) -> Option<TracerProvider> {
     if !headers.is_empty() {
         builder = builder.with_headers(headers);
     }
-    let exporter = builder.build().ok()?;
+    let exporter = RedactingSpanExporter::new(builder.build().ok()?);
 
     let provider = TracerProvider::builder()
         .with_sampler(Sampler::AlwaysOn)
@@ -639,6 +865,11 @@ impl RunTrace {
         span.end();
     }
 
+    /// Set an attribute on the root span (e.g. `git.head_sha` at finish).
+    pub fn set_attribute(&mut self, kv: KeyValue) {
+        self.root.set_attribute(kv);
+    }
+
     /// Set `final.status` and end the root span.
     pub fn end(mut self, final_status: &str) {
         self.root
@@ -647,12 +878,17 @@ impl RunTrace {
     }
 }
 
-/// A `boty.turn` span; ends when dropped.
+/// A `boty.turn` span; ends when dropped (or explicitly via `end`).
 pub struct TurnSpan {
     span: SdkSpan,
 }
 
 impl TurnSpan {
+    /// End the turn span explicitly at the end of the turn.
+    pub fn end(&mut self) {
+        self.span.end();
+    }
+
     /// Start a `boty.model_call` span as a child of this turn.
     pub fn model_call_span(&self, tracer: &opentelemetry_sdk::trace::Tracer) -> SdkSpan {
         tracer
@@ -711,6 +947,25 @@ pub fn model_call_attributes(
         KeyValue::new("boty.prompt", redacted_head(prompt, MAX_PROMPT_BYTES)),
         KeyValue::new("boty.response", redacted_head(response, MAX_PROMPT_BYTES)),
     ]
+}
+
+/// Record a FAILED `boty.model_call` span: model, latency, prompt and an
+/// OpenTelemetry error status (the description is redacted by the choke point).
+pub fn record_model_call_error(
+    span: &mut SdkSpan,
+    model: &str,
+    latency_ms: u64,
+    prompt: &str,
+    error: &str,
+) {
+    span.set_attribute(KeyValue::new("gen_ai.request.model", model.to_string()));
+    span.set_attribute(KeyValue::new("boty.latency_ms", latency_ms as i64));
+    span.set_attribute(KeyValue::new(
+        "boty.prompt",
+        redacted_head(prompt, MAX_PROMPT_BYTES),
+    ));
+    span.set_status(Status::error(error.to_string()));
+    span.end();
 }
 
 /// Attributes for the `boty.tool_call` span.
