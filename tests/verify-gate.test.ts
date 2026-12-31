@@ -380,6 +380,147 @@ describe('GitHub check runs gate', () => {
     expect(calls).toBe(1);
   });
 
+  it('queued checks then green -> passes (keeps polling while queued)', async () => {
+    // Regression for commit 2d82208: queued/in_progress checks used to be
+    // judged as ci_failed on the first poll. They must keep the gate polling.
+    let calls = 0;
+    const fetchFn = mockFetch((url: string) => {
+      if (url.includes('/check-runs')) {
+        calls += 1;
+        if (calls === 1) {
+          // First poll: every required check is queued.
+          const queued = REQUIRED_CI_CHECKS.map((name, index) =>
+            ghRun({ name, id: 1000 + index, status: 'queued', conclusion: null }),
+          );
+          return Promise.resolve(jsonResponse({ check_runs: queued }));
+        }
+        // Later polls: all green.
+        return Promise.resolve(jsonResponse({ check_runs: allGreenRuns() }));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+    const outcome = await waitForCiChecks({
+      repo: 'iker592/factory',
+      headSha: HEAD_SHA,
+      token: 'ghp_test',
+      fetchFn,
+      now: (): number => 0,
+      sleep: (): Promise<void> => Promise.resolve(),
+      timeoutMs: 1_000_000,
+      pollIntervalMs: 500,
+    });
+    expect(outcome.passed).toBe(true);
+    expect(calls).toBeGreaterThan(1);
+  });
+
+  it('in progress then red -> ci_failed once everything has finished', async () => {
+    let calls = 0;
+    const failingRuns = REQUIRED_CI_CHECKS.map((name, index) =>
+      ghRun({ name, id: 1000 + index, conclusion: name === 'test-python' ? 'failure' : 'success' }),
+    );
+    const fetchFn = mockFetch((url: string) => {
+      if (url.includes('/check-runs')) {
+        calls += 1;
+        if (calls === 1) {
+          // First poll: everything still in progress.
+          const running = REQUIRED_CI_CHECKS.map((name, index) =>
+            ghRun({ name, id: 1000 + index, status: 'in_progress', conclusion: null }),
+          );
+          return Promise.resolve(jsonResponse({ check_runs: running }));
+        }
+        // Second poll: all completed, test-python red.
+        return Promise.resolve(jsonResponse({ check_runs: failingRuns }));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+    const outcome = await waitForCiChecks({
+      repo: 'iker592/factory',
+      headSha: HEAD_SHA,
+      token: 'ghp_test',
+      fetchFn,
+      now: (): number => 0,
+      sleep: (): Promise<void> => Promise.resolve(),
+      timeoutMs: 1_000_000,
+      pollIntervalMs: 500,
+    });
+    expect(outcome.passed).toBe(false);
+    if (!outcome.passed) {
+      expect(outcome.stoppedReason).toBe('ci_failed');
+      expect(outcome.missingChecks).toEqual([]);
+      expect(outcome.notPassedChecks).toEqual(['test-python']);
+    }
+    expect(calls).toBe(2);
+  });
+
+  it('a check that never appears times out and is not passed', async () => {
+    // Five checks green, check-imports never shows up. Missing checks are
+    // pending forever, so the wait limit must expire with ci_timeout.
+    const fiveGreen = REQUIRED_CI_CHECKS.filter(name => name !== 'check-imports').map((name, index) =>
+      ghRun({ name, id: 1000 + index }),
+    );
+    let calls = 0;
+    const fetchFn = mockFetch((url: string) => {
+      if (url.includes('/check-runs')) {
+        calls += 1;
+        return Promise.resolve(jsonResponse({ check_runs: fiveGreen }));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+    const outcome = await waitForCiChecks({
+      repo: 'iker592/factory',
+      headSha: HEAD_SHA,
+      token: 'ghp_test',
+      fetchFn,
+      now: (): number => calls * 60_000,
+      sleep: (): Promise<void> => Promise.resolve(),
+      timeoutMs: 1000,
+      pollIntervalMs: 500,
+    });
+    expect(outcome.passed).toBe(false);
+    if (!outcome.passed) {
+      expect(outcome.stoppedReason).toBe('ci_timeout');
+      expect(outcome.missingChecks).toEqual(['check-imports']);
+    }
+    expect(calls).toBeGreaterThan(1);
+  });
+
+  it('some checks done with one still running keeps polling instead of failing early', async () => {
+    // Five checks completed green, build-docker still in_progress. The gate
+    // must NOT stop with ci_failed on the first poll; it keeps polling until
+    // the deadline and reports ci_timeout.
+    let calls = 0;
+    const fetchFn = mockFetch((url: string) => {
+      if (url.includes('/check-runs')) {
+        calls += 1;
+        const runs = REQUIRED_CI_CHECKS.map((name, index) =>
+          name === 'build-docker'
+            ? ghRun({ name, id: 1000 + index, status: 'in_progress', conclusion: null })
+            : ghRun({ name, id: 1000 + index }),
+        );
+        return Promise.resolve(jsonResponse({ check_runs: runs }));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+    const outcome = await waitForCiChecks({
+      repo: 'iker592/factory',
+      headSha: HEAD_SHA,
+      token: 'ghp_test',
+      fetchFn,
+      now: (): number => calls * 60_000,
+      sleep: (): Promise<void> => Promise.resolve(),
+      timeoutMs: 1000,
+      pollIntervalMs: 500,
+    });
+    expect(outcome.passed).toBe(false);
+    if (!outcome.passed) {
+      expect(outcome.stoppedReason).toBe('ci_timeout');
+      expect(outcome.missingChecks).toEqual([]);
+      expect(outcome.notPassedChecks).toEqual(['build-docker']);
+    }
+    // Kept polling rather than failing early on the first poll.
+    expect(calls).toBeGreaterThan(1);
+  });
+
   it('code-review red with all six required checks green -> passes and surfaces findings', async () => {
     const reviewBody = 'Claude code-review found a potential bug in verify-gate.ts.';
     const fetchFn = mockFetch((url: string) => {

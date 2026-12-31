@@ -406,15 +406,43 @@ export async function collectCodeReviewFindings(
 }
 
 /**
+ * Required checks that are still pending: missing entirely, or their latest
+ * run for ANY trigger is not `status === 'completed'` (queued, in_progress,
+ * requested, ...). Missing checks are pending, never passed.
+ */
+export function findPendingRequiredChecks(
+  runs: CheckRunLike[],
+  required: readonly string[] = REQUIRED_CI_CHECKS,
+): string[] {
+  const grouped = groupGithubActionsChecks(runs);
+  const pending: string[] = [];
+  for (const name of required) {
+    const entry = grouped.get(name);
+    if (!entry || entry.triggers.length === 0) {
+      pending.push(name);
+      continue;
+    }
+    const anyUnfinished = entry.triggers.some(trigger => trigger.latest.status !== 'completed');
+    if (anyUnfinished) pending.push(name);
+  }
+  return pending;
+}
+
+/**
  * Poll GitHub check runs on the PR's exact head SHA until all REQUIRED_CI_CHECKS
  * are green, every required check has finished red, or the wait limit expires.
  *
- * A FINISHED RED CHECK is a definitive failure: when every required check is
- * present and completed but at least one latest trigger is not `success`, stop
- * immediately with `stoppedReason: 'ci_failed'` instead of waiting for the
- * deadline. The wait limit only applies while checks are still missing, queued,
- * or in progress; expiry then yields `stoppedReason: 'ci_timeout'`. Neither
- * outcome is ever `passed`.
+ * A check counts as PENDING while it is missing entirely or its latest run for
+ * ANY trigger is not `status === 'completed'` (queued, in_progress, ...). While
+ * anything is pending the gate keeps polling; a missing check is never counted
+ * as a pass.
+ *
+ * `ci_failed` is returned ONLY when all six required checks have finished
+ * (every latest trigger of every required check is `completed`) and at least
+ * one is not `success` — a definitive failure, so the repair loop can feed it
+ * back without burning the whole wait limit. If the wait limit expires while
+ * anything is still pending or missing, the result is not passed with
+ * `stoppedReason: 'ci_timeout'`. Neither failure outcome is ever `passed`.
  */
 export async function waitForCiChecks(options: CheckGateOptions): Promise<CheckGateOutcome> {
   const fetchFn = options.fetchFn ?? globalThis.fetch;
@@ -446,11 +474,16 @@ export async function waitForCiChecks(options: CheckGateOptions): Promise<CheckG
       stoppedByDeadline = false;
       break;
     }
-    // Finished red check: every required check is present and completed, but
-    // at least one latest trigger is not `success`. That is a definitive CI
-    // failure — stop immediately so the repair loop can feed it back, instead
-    // of burning the whole wait limit and reporting ci_timeout.
-    if (lastJudgement.missingChecks.length === 0 && lastJudgement.notPassedChecks.length > 0) {
+    // Pending checks: a required check whose latest run for ANY trigger is not
+    // `completed` (queued / in_progress), or that has not appeared yet. Keep
+    // polling while anything is pending — a queued or in-progress check must
+    // never be mistaken for a finished red check.
+    const pendingChecks = findPendingRequiredChecks(latestRuns);
+    if (pendingChecks.length === 0) {
+      // All six required checks have finished (every latest trigger is
+      // `completed`) and at least one is not `success`. That is a definitive
+      // CI failure — stop immediately so the repair loop can feed it back,
+      // instead of burning the whole wait limit and reporting ci_timeout.
       stoppedByDeadline = false;
       break;
     }
