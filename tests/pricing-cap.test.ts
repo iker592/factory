@@ -420,7 +420,9 @@ describe('per-pod cost limit', () => {
         expect(doneLine?.['total_cost_usd'] as number).toBeCloseTo(settledCostUsd, 8);
 
         // The run settles the actual cost, not the reservation.
-        const callDoc = db.docs.get(spendCallPath(MONTH, 'ticket-cap:builder:1'));
+        const callDoc = [...db.docs.entries()].find(
+          ([path]) => path.startsWith(spendCallPath(MONTH, 'ticket-cap:builder:1')),
+        )?.[1];
         expect(callDoc?.['state']).toBe('settled');
         expect(callDoc?.['costUsd'] as number).toBeCloseTo(settledCostUsd, 8);
         expect(callDoc?.['reservedUsd'] as number).toBeCloseTo(settledCostUsd, 8);
@@ -680,5 +682,216 @@ describe('per-pod cost limit', () => {
     await guard.settlePodCall({ callId, costUsd: 0.01 });
     expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(0.01, 10);
     expect(db.docs.get(spendCallPath(MONTH, callId))?.['reservedUsd']).toBeCloseTo(0.01, 10);
+  });
+
+  it('settles a FAILED pod: the reservation is released down to the real cost', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => DECEMBER,
+    });
+    const podLogs = [
+      JSON.stringify({
+        type: 'meter',
+        turn: 1,
+        input_tokens: 40_000,
+        cached_tokens: 5_000,
+        output_tokens: 1_800,
+        cost_usd: 0.002763,
+      }),
+      'fatal: Authentication failed',
+    ].join('\n');
+    const expectedCost = priceModelCall(QWEN, {
+      inputTokens: 40_000,
+      outputTokens: 1_800,
+      cachedInputTokens: 5_000,
+    });
+
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        return Promise.resolve(jsonResponse({ status: { failed: 1 } }));
+      }
+      if (method === 'GET' && url.includes('/pods?labelSelector=')) {
+        return Promise.resolve(
+          jsonResponse({
+            items: [
+              {
+                metadata: { name: 'pod-failed' },
+                status: {
+                  containerStatuses: [
+                    { name: 'boty-kernel', state: { terminated: { exitCode: 128, message: 'git push failed' } } },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (method === 'GET' && url.includes('/pods/pod-failed/log')) {
+        return Promise.resolve(textResponse(podLogs));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'ticket-failed-pod',
+      role: 'builder',
+      model: QWEN,
+    });
+
+    await withTempDir(async testDir => {
+      const result = await new DagExecutor({
+        repoPath: testDir,
+        boardPath: join(testDir, 'board.jsonl'),
+        roleRuntimes: new Map([['builder', runtime]]),
+        hfSpend: { guard, runId: 'ticket-failed-pod' },
+      }).execute(singleBuilderDag());
+
+      // The pod really failed...
+      expect(result.success).toBe(false);
+      expect(result.nodeExecutions.get('builder')?.status).toBe('failed');
+      expect(result.nodeExecutions.get('builder')?.error).toBe('git push failed');
+
+      // ...and its spend was settled: the $0.25 reservation is released down to
+      // the exact cost, not kept at the full reservation.
+      const callEntry = [...db.docs.entries()].find(([path]) =>
+        path.startsWith(spendCallPath(MONTH, 'ticket-failed-pod:builder:1')),
+      );
+      expect(callEntry?.[1]).toMatchObject({ state: 'settled', costSource: 'computed' });
+      expect(callEntry?.[1]['costUsd'] as number).toBeCloseTo(expectedCost, 8);
+      expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd'] as number).toBeCloseTo(expectedCost, 8);
+    });
+  });
+
+  it('a repair attempt and a same-month rerun each get a fresh reservation and start a pod', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => DECEMBER,
+    });
+    const submitted: SubmittedManifest[] = [];
+    const fetchFn = fakeGkeFetch(submitted, { input: 10_000, cached: 0, output: 500 });
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'ticket-rerun',
+      role: 'builder',
+      model: QWEN,
+      guard,
+    });
+
+    await withTempDir(async testDir => {
+      const run = (): Promise<{ success: boolean }> =>
+        new DagExecutor({
+          repoPath: testDir,
+          boardPath: join(testDir, 'board.jsonl'),
+          roleRuntimes: new Map([['builder', runtime]]),
+          hfSpend: { guard, runId: 'ticket-rerun' },
+        }).execute(singleBuilderDag());
+
+      // First attempt, then a repair attempt, then a same-month rerun: all three
+      // reuse the same node id and attempt number, so only a unique attempt id
+      // keeps them from colliding with an already-settled call.
+      expect((await run()).success).toBe(true);
+      expect((await run()).success).toBe(true);
+      expect((await run()).success).toBe(true);
+
+      expect(submitted).toHaveLength(3);
+      for (const manifest of submitted) {
+        const cfg = manifestConfig(manifest);
+        expect(cfg['max_cost_usd'] as number).toBeGreaterThan(0);
+      }
+
+      const callDocs = [...db.docs.entries()].filter(([path]) =>
+        path.startsWith(spendCallPath(MONTH, 'ticket-rerun:builder:1')),
+      );
+      expect(callDocs).toHaveLength(3);
+      for (const [, doc] of callDocs) {
+        expect(doc['state']).toBe('settled');
+        expect(doc['costUsd'] as number).toBeGreaterThan(0);
+      }
+    });
+  });
+
+  it('a poll error after job creation keeps the reservation and deletes the job', async () => {
+    const db = new MemorySpendDb();
+    const reservedEstimate = priceModelCall(QWEN, HF_PRICES.defaultNextCall);
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: reservedEstimate,
+      now: (): Date => DECEMBER,
+    });
+    const deletedUrls: string[] = [];
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        return Promise.reject(new Error('apiserver unreachable'));
+      }
+      if (method === 'DELETE' && url.includes('/jobs/')) {
+        deletedUrls.push(url);
+        return Promise.resolve(jsonResponse({ status: 'Success' }));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'ticket-poll-err',
+      role: 'builder',
+      model: QWEN,
+    });
+
+    await withTempDir(async testDir => {
+      const result = await new DagExecutor({
+        repoPath: testDir,
+        boardPath: join(testDir, 'board.jsonl'),
+        roleRuntimes: new Map([['builder', runtime]]),
+        hfSpend: { guard, runId: 'ticket-poll-err' },
+      }).execute(singleBuilderDag());
+
+      expect(result.success).toBe(false);
+      expect(result.nodeExecutions.get('builder')?.status).toBe('failed');
+
+      // The pod may have spent money: the full reservation is still held.
+      expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(reservedEstimate, 8);
+      const callEntry = [...db.docs.entries()].find(([path]) =>
+        path.startsWith(spendCallPath(MONTH, 'ticket-poll-err:builder:1')),
+      );
+      expect(callEntry?.[1]).toMatchObject({
+        state: 'reserved',
+        usageUnknown: true,
+        usageUnknownReason: 'k8s_poll_error',
+        reservedUsd: reservedEstimate,
+      });
+
+      // ...and the k8s Job was deleted through the runner's own path.
+      expect(deletedUrls).toHaveLength(1);
+    });
   });
 });

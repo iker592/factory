@@ -363,27 +363,32 @@ impl Kernel {
 
             // Worst-case check BEFORE the call: prompt tokens at the input
             // price plus max_tokens (default 32_000) at the output price.
+            // An unpriced model has no worst case, so a cost cap cannot be
+            // enforced: refuse the call instead of sending it blind.
             if let Some(cap) = config.max_cost_usd {
                 let prompt_tokens = estimate_prompt_tokens(&messages);
                 let max_tokens = config.resolved_max_tokens();
-                if let Some(worst) = worst_case_call_cost_usd(
+                let worst = worst_case_call_cost_usd(
                     &config.model,
                     prompt_tokens,
                     max_tokens,
                     config.pricing,
-                ) {
-                    if meta.total_cost_usd + worst > cap {
-                        return finish_run(
-                            &meta_path,
-                            &result_path,
-                            &mut meta,
-                            started,
-                            "stopped",
-                            "max_cost_usd",
-                            &last_assistant_text,
-                            &on_event,
-                        );
-                    }
+                );
+                let over_cap = match worst {
+                    Some(worst) => meta.total_cost_usd + worst > cap,
+                    None => true,
+                };
+                if over_cap {
+                    return finish_run(
+                        &meta_path,
+                        &result_path,
+                        &mut meta,
+                        started,
+                        "stopped",
+                        "max_cost_usd",
+                        &last_assistant_text,
+                        &on_event,
+                    );
                 }
             }
 

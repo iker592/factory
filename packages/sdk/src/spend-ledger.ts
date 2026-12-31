@@ -14,6 +14,13 @@
  */
 export type CostSource = 'hf_billed' | 'computed';
 
+/** Cost source label for one model call inside a pod. */
+export interface CallCostLabel {
+  costSource: CostSource;
+  /** Router-reported cost for this call, when present. */
+  hfCostUsd?: number;
+}
+
 export interface SpendDoc {
   exists: boolean;
   data(): Record<string, unknown> | undefined;
@@ -210,6 +217,8 @@ export class DocumentSpendLedger {
     costSource: CostSource;
     /** Cost reported by the HF router, when present. */
     hfCostUsd?: number;
+    /** Per-call cost source labels for the pod, when known. */
+    callCosts?: CallCostLabel[];
     updatedAt: string;
   }): Promise<void> {
     await this.db.transaction(async (tx): Promise<void> => {
@@ -229,6 +238,7 @@ export class DocumentSpendLedger {
         costUsd: nextReserved,
         costSource: input.costSource,
         ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
+        ...(input.callCosts !== undefined ? { callCosts: input.callCosts } : {}),
         ts: input.updatedAt,
       });
       tx.set(monthPath, {

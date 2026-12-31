@@ -97,6 +97,13 @@ export interface GkeBotyJobUsage {
   totalTokens: number;
 }
 
+/** Cost source label for one model call inside a pod. */
+export interface PodCallCost {
+  costSource: 'hf_billed' | 'computed';
+  /** Router-reported cost for this call, when present. */
+  hfCostUsd?: number;
+}
+
 export interface GkeBotyJobResult {
   jobName: string;
   namespace: string;
@@ -111,6 +118,8 @@ export interface GkeBotyJobResult {
   totalCostUsd?: number;
   /** Sum of the HF router's own `hf_cost_usd` values reported by the pod, when present. */
   hfCostUsd?: number;
+  /** Per-call cost source labels, in the order the pod reported them. */
+  callCosts?: PodCallCost[];
   error?: string;
 }
 
@@ -220,6 +229,8 @@ export interface ParsedBotyLogs {
   totalCostUsd?: number;
   /** Sum of the HF router's own `hf_cost_usd` values reported by the pod, when present. */
   hfCostUsd?: number;
+  /** Per-call cost source labels, in the order the pod reported them. */
+  callCosts?: PodCallCost[];
   error?: string;
 }
 
@@ -508,6 +519,9 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
   let turns: number | undefined;
   let totalCostUsd: number | undefined;
   let hfCostUsd: number | undefined;
+  let meterCalls = 0;
+  let billedCalls = 0;
+  const callCosts: PodCallCost[] = [];
   let error: string | undefined;
 
   for (const rawLine of logs.split('\n')) {
@@ -539,11 +553,23 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
       if (typeof parsed['cost_usd'] === 'number' && Number.isFinite(parsed['cost_usd'])) {
         totalCostUsd = parsed['cost_usd'];
       }
-      if (typeof parsed['hf_cost_usd'] === 'number' && Number.isFinite(parsed['hf_cost_usd'])) {
-        hfCostUsd = (hfCostUsd ?? 0) + parsed['hf_cost_usd'];
-      }
+      const callHfCost =
+        typeof parsed['hf_cost_usd'] === 'number' && Number.isFinite(parsed['hf_cost_usd'])
+          ? parsed['hf_cost_usd']
+          : undefined;
       if (sawTokens) {
         usageKnown = true;
+        meterCalls += 1;
+        // Label the cost source PER CALL: a call the router billed is
+        // `hf_billed`, a call priced from the table is `computed`.
+        callCosts.push({
+          costSource: callHfCost !== undefined ? 'hf_billed' : 'computed',
+          ...(callHfCost !== undefined ? { hfCostUsd: callHfCost } : {}),
+        });
+      }
+      if (callHfCost !== undefined) {
+        hfCostUsd = (hfCostUsd ?? 0) + callHfCost;
+        billedCalls += 1;
       }
     } else if (type === 'done') {
       if (typeof parsed['stop_reason'] === 'string') stopReason = parsed['stop_reason'];
@@ -569,7 +595,12 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
     ...(stopReason !== undefined ? { stopReason } : {}),
     ...(turns !== undefined ? { turns } : {}),
     ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
-    ...(hfCostUsd !== undefined ? { hfCostUsd } : {}),
+    // The billed total is only a complete cost for the pod when EVERY model
+    // call in it reported a router cost; a partial sum is not a cost source.
+    ...(hfCostUsd !== undefined && meterCalls > 0 && billedCalls === meterCalls
+      ? { hfCostUsd }
+      : {}),
+    ...(callCosts.length > 0 ? { callCosts } : {}),
     ...(error !== undefined ? { error } : {}),
   };
 }
@@ -865,7 +896,22 @@ export class GkeBotyRunner {
     const jobName = `${prefix}-${suffix}`;
     const manifest = buildBotyJobManifest(jobName, req, this.config);
 
-    await this.createJob(manifest);
+    try {
+      await this.createJob(manifest);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // A definite API rejection (HTTP status) means the Job was never created.
+      if (message.startsWith('Kubernetes create Job failed (')) throw err;
+      // Anything else (network error, unreadable response) is ambiguous: the
+      // Job may exist and may already be spending. Keep the reservation and
+      // delete the Job through the runner's own runtime path.
+      await this.deleteJob(jobName).catch(() => undefined);
+      throw new RuntimeCallError(message, {
+        usageUnknown: true,
+        usageUnknownReason: 'k8s_create_error_ambiguous',
+        cause: err,
+      });
+    }
 
     const timeoutMs = req.timeoutMs ?? this.config.defaultTimeoutMs;
     const deadline = Date.now() + timeoutMs;
@@ -894,6 +940,9 @@ export class GkeBotyRunner {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // The Job was created and may have spent money: usage is unknown, so the
+      // reservation must stay counted, and the Job must be deleted.
+      await this.deleteJob(jobName).catch(() => undefined);
       throw new RuntimeCallError(message, {
         usageUnknown: true,
         usageUnknownReason: 'k8s_poll_error',
@@ -927,6 +976,7 @@ export class GkeBotyRunner {
         ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
         ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
         ...(parsed.hfCostUsd !== undefined ? { hfCostUsd: parsed.hfCostUsd } : {}),
+        ...(parsed.callCosts !== undefined ? { callCosts: parsed.callCosts } : {}),
         error: `GKE Job '${jobName}' timed out after ${timeoutMs}ms and was cleaned up`,
       };
     }
@@ -959,6 +1009,7 @@ export class GkeBotyRunner {
       ...(parsed.turns !== undefined ? { turns: parsed.turns } : {}),
       ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
       ...(parsed.hfCostUsd !== undefined ? { hfCostUsd: parsed.hfCostUsd } : {}),
+      ...(parsed.callCosts !== undefined ? { callCosts: parsed.callCosts } : {}),
       ...(error !== undefined ? { error } : {}),
     };
   }
@@ -1042,7 +1093,8 @@ export class GkeBotyRuntime implements Runtime {
         ? this.model + this.providerSuffix
         : this.model;
     const runId = this.runId ?? this.ticketId;
-    const callId = request.callId ?? `${runId}:${this.role}:1`;
+    const callId =
+      request.callId ?? `${runId}:${this.role}:1:${randomBytes(4).toString('hex')}`;
 
     // Reserve the pod's cost limit up front, BEFORE the pod starts:
     // maxCostUsd = min($0.25, what's left under the monthly HF cap).
@@ -1083,27 +1135,39 @@ export class GkeBotyRuntime implements Runtime {
         ...(this.runId !== undefined ? { runId: this.runId } : {}),
       });
     } catch (err) {
-      // The pod never ran (e.g. Kubernetes rejected the Job): release the hold.
-      if (this.guard) await this.guard.releaseCall(callId).catch(() => undefined);
+      if (this.guard) {
+        if (err instanceof RuntimeCallError && err.usageUnknown) {
+          // The pod may have run and spent money: keep the full reservation.
+          await this.guard
+            .markCallUsageUnknown(callId, err.usageUnknownReason ?? 'gke_job_usage_unknown')
+            .catch(() => undefined);
+        } else {
+          // The pod never ran (e.g. Kubernetes rejected the Job): release the hold.
+          await this.guard.releaseCall(callId).catch(() => undefined);
+        }
+      }
       throw err;
     }
 
     // Settle actual cost and release the unused reservation, on success AND failure.
     if (this.guard) {
       if (result.usageKnown) {
-        const actualCostUsd = priceModelCall(this.model, {
-          inputTokens: result.usage.promptTokens,
-          outputTokens: result.usage.completionTokens,
-          cachedInputTokens: result.usage.cachedTokens ?? 0,
-        });
+        // A router-billed cost (when every call in the pod reported one) IS the
+        // cost; otherwise it is tokens times the pinned price table.
+        const actualCostUsd =
+          result.hfCostUsd ??
+          priceModelCall(this.model, {
+            inputTokens: result.usage.promptTokens,
+            outputTokens: result.usage.completionTokens,
+            cachedInputTokens: result.usage.cachedTokens ?? 0,
+          });
         await this.guard
           .settlePodCall({
             callId,
             costUsd: actualCostUsd,
-            // The pod's cost is tokens times the price table unless the router
-            // itself reported a cost for the run.
             costSource: result.hfCostUsd !== undefined ? 'hf_billed' : 'computed',
             ...(result.hfCostUsd !== undefined ? { hfCostUsd: result.hfCostUsd } : {}),
+            ...(result.callCosts !== undefined ? { callCosts: result.callCosts } : {}),
           })
           .catch(() => undefined);
       } else {
@@ -1117,7 +1181,13 @@ export class GkeBotyRuntime implements Runtime {
       const message =
         result.error ?? `GKE boty job '${result.jobName}' ended with status ${result.status}`;
       if (result.usageKnown) {
-        throw new RuntimeCallError(message, { usage: result.usage });
+        // Keep the failed pod's HF cost so the final settlement still sees it.
+        throw new RuntimeCallError(message, {
+          usage: {
+            ...result.usage,
+            ...(result.hfCostUsd !== undefined ? { hfCostUsd: result.hfCostUsd } : {}),
+          },
+        });
       }
       throw new RuntimeCallError(message, {
         usageUnknown: true,

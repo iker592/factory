@@ -10,7 +10,7 @@ import {
   HF_PRICES,
   type TokenCounts,
 } from './hf-prices.js';
-import { DocumentSpendLedger, type CostSource } from './spend-ledger.js';
+import { DocumentSpendLedger, type CallCostLabel, type CostSource } from './spend-ledger.js';
 
 /** Hard ceiling for a single GKE pod's model spend. */
 export const DEFAULT_POD_MAX_COST_USD = 0.25;
@@ -292,7 +292,9 @@ export class HfSpendGuard {
     hfCostUsd?: number;
   } & PricedCall): Promise<{ costUsd: number; monthToDateUsd: number; duplicate: boolean; event: ModelCallEvent }> {
     assertCallId(input.callId);
-    const costUsd = priceModelCall(input.model, input);
+    // A router-reported cost IS the cost; only fall back to the price table
+    // when the router did not bill this call.
+    const costUsd = input.hfCostUsd ?? priceModelCall(input.model, input);
     // A router-reported cost is `hf_billed`; a price-table cost is `computed`.
     const costSource: CostSource = input.hfCostUsd !== undefined ? 'hf_billed' : 'computed';
     const month = utcMonthId(this.now());
@@ -347,6 +349,8 @@ export class HfSpendGuard {
     costSource?: CostSource;
     /** Cost reported by the HF router, when present. */
     hfCostUsd?: number;
+    /** Per-call cost source labels for the pod, when known. */
+    callCosts?: CallCostLabel[];
   }): Promise<void> {
     assertCallId(input.callId);
     const month = utcMonthId(this.now());
@@ -356,6 +360,7 @@ export class HfSpendGuard {
       costUsd: input.costUsd,
       costSource: input.costSource ?? 'computed',
       ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
+      ...(input.callCosts !== undefined ? { callCosts: input.callCosts } : {}),
       updatedAt: this.now().toISOString(),
     });
   }

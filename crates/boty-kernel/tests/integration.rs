@@ -748,6 +748,51 @@ async fn test_worst_case_check_refuses_call_before_it_happens() {
     );
 }
 
+/// 5b2. An unpriced model has no worst case, so a cost cap cannot be
+/// enforced: the call is refused instead of being sent blind.
+#[tokio::test]
+async fn test_unpriced_model_is_refused_when_max_cost_usd_is_set() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_text_chunks(&["should never be called"], 10, 0, 5))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let config = RunConfig {
+        base_url,
+        model: "some-org/Unpriced-Model-9000".to_string(),
+        max_cost_usd: Some(1.0),
+        max_turns: 5,
+        ..RunConfig::default()
+    };
+
+    let out = Kernel::new()
+        .run_task(
+            "sess-unpriced",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("unpriced refusal should return Ok with stopped meta");
+
+    assert_eq!(out.meta.turns, 0);
+    assert_eq!(out.meta.status, "stopped");
+    assert_eq!(out.meta.stop_reason.as_deref(), Some("max_cost_usd"));
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        0,
+        "an unpriced model must never be called when max_cost_usd is set"
+    );
+}
+
 /// 5c. max_tokens defaults to 32_000 in the request payload and in the
 /// worst-case calculation; an explicit max_tokens is honored.
 #[tokio::test]

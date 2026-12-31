@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import { promises as fs } from 'fs';
 import { dirname } from 'path';
 import type {
@@ -69,6 +70,10 @@ export class DagExecutor {
   }
 
   async execute(dag: DagSpec): Promise<DagExecutionResult> {
+    // Every execution gets its own attempt id: a repair attempt or a rerun in
+    // the same month must reserve a FRESH pod cap instead of reusing a call id
+    // that is already settled in the spend ledger.
+    const attemptId = randomBytes(4).toString('hex');
     const nodeExecutions = new Map<string, NodeExecution>();
     const events: DagExecutionEvent[] = [];
     const control: RunControl = { failed: false, halted: false, denial: null, seq: 0 };
@@ -112,7 +117,7 @@ export class DagExecutor {
         const node = dag.nodes.find(n => n.id === nodeId);
         if (!node) continue;
 
-        const promise = this.executeNode(node, nodeExecutions, events, dag, control)
+        const promise = this.executeNode(node, nodeExecutions, events, dag, control, attemptId)
           .then(() => {
             if (control.denial) {
               control.halted = true;
@@ -229,6 +234,7 @@ export class DagExecutor {
     events: DagExecutionEvent[],
     _dag: DagSpec,
     control: RunControl,
+    attemptId: string,
   ): Promise<void> {
     const execution = executions.get(node.id);
     if (!execution) return;
@@ -251,7 +257,9 @@ export class DagExecutor {
     const spend = this.config.hfSpend;
 
     for (let attempt = 1; attempt <= node.budget.maxAttempts; attempt++) {
-      const callId = spend ? `${spend.runId}:${node.id}:${attempt.toString()}` : '';
+      const callId = spend
+        ? `${spend.runId}:${node.id}:${attempt.toString()}:${attemptId}`
+        : '';
       const agent = this.createAgent(runtime, node, callId);
       let reserved = false;
       if (spend) {
