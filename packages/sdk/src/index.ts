@@ -88,6 +88,7 @@ export type {
 } from './verify-gate.js';
 export {
   DEFAULT_TICKET_REPO,
+  generateTraceId,
   buildRepairTask,
   applyRepairFeedback,
   runGuardedTicket,
@@ -128,6 +129,19 @@ export type {
   K8sJobResponse,
   ParsedBotyLogs,
 } from './gke-boty-runner.js';
+export {
+  exportVerifyCheckSpans,
+  buildVerifyCheckOtlpPayload,
+  redactSecrets,
+  isValidTraceId,
+  TRACE_SERVICE_NAME,
+  DEFAULT_TELEMETRY_ENDPOINT,
+  METADATA_TOKEN_URL,
+} from './otel-trace.js';
+export type {
+  VerifyCheckSpanInput,
+  ExportVerifyCheckSpansOptions,
+} from './otel-trace.js';
 export { createFirestoreSpendLedger } from './spend-firestore.js';
 export {
   FirestoreEventSink,
