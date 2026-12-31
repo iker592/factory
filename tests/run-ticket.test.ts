@@ -11,6 +11,7 @@ import {
   shouldExitNonZero,
 } from '../packages/cli/src/run-ticket.js';
 import { defaultTicketDag } from '../packages/sdk/src/ticket-runner.js';
+import { REQUIRED_CI_CHECKS } from '../packages/sdk/src/verify-gate.js';
 import type { TicketRunResult } from '../packages/sdk/src/ticket-runner.js';
 import { RealNotionClient } from '../packages/sdk/src/notion-client.js';
 import type { NotionClient, NotionTicket, NotionUpdateRequest } from '../packages/sdk/src/notion-client.js';
@@ -20,6 +21,7 @@ import { tmpdir } from 'os';
 import { randomBytes } from 'crypto';
 
 const QWEN = 'Qwen/Qwen4-35B-A3B';
+const HEAD_SHA = 'abc123def456';
 
 class MemoryEvents implements EventSink {
   readonly events: BoardEvent[] = [];
@@ -200,7 +202,10 @@ describe('productionDeps Firestore/GCS wiring', () => {
         node.budget = { maxAttempts: 1, timeoutMs: 5000 };
       }
 
-      const result = await runTicket('ticket-wire', deps);
+      const result = await runTicket('ticket-wire', deps, {
+        createVerifyLocal: () => (): Promise<{ passed: boolean; results: []; failures: [] }> =>
+          Promise.resolve({ passed: true, results: [], failures: [] }),
+      });
       expect(result).toEqual({ started: true, ticketId: 'ticket-wire', success: true });
       expect(runs.runs.get('ticket-wire')?.status).toBe('passed');
       expect(events.events.some(e => e.kind === 'dag_start')).toBe(true);
@@ -286,10 +291,31 @@ describe('productionDeps Firestore/GCS wiring', () => {
       if (method === 'POST' && url === 'https://api.github.com/repos/iker592/factory/pulls') {
         return Promise.resolve(
           new Response(
-            JSON.stringify({ html_url: 'https://github.com/iker592/factory/pull/77', number: 77 }),
+            JSON.stringify({
+              html_url: 'https://github.com/iker592/factory/pull/77',
+              number: 77,
+              head: { sha: HEAD_SHA },
+            }),
             { status: 201 },
           ),
         );
+      }
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/check-runs`)) {
+        // Green GitHub CI check runs on the PR's exact head SHA.
+        const checkRuns = REQUIRED_CI_CHECKS.map((name, index) => ({
+          id: 1000 + index,
+          name,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-actions' },
+          check_suite: { id: 100 },
+          started_at: '2026-12-22T00:00:00Z',
+          completed_at: '2026-12-22T00:05:00Z',
+        }));
+        return Promise.resolve(new Response(JSON.stringify({ check_runs: checkRuns }), { status: 200 }));
+      }
+      if (method === 'GET' && (url.includes('/pulls/77/comments') || url.includes('/issues/77/comments'))) {
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
       }
       return Promise.resolve(new Response('not found', { status: 404 }));
     });
@@ -319,6 +345,8 @@ describe('productionDeps Firestore/GCS wiring', () => {
         },
         createNotionClient: () => notionClient,
         fetchFn: githubFetch,
+        createVerifyLocal: () => (): Promise<{ passed: boolean; results: []; failures: [] }> =>
+          Promise.resolve({ passed: true, results: [], failures: [] }),
       });
 
       expect(result).toEqual({

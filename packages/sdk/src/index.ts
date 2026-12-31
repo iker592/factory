@@ -62,7 +62,34 @@ export {
   wouldPassCap,
 } from './hf-spend.js';
 export {
+  REQUIRED_CI_CHECKS,
+  CODE_REVIEW_CHECK_NAME,
+  ciCommands,
+  runCiCommand,
+  runLocalVerification,
+  groupGithubActionsChecks,
+  isRunPassed,
+  judgeCheckRuns,
+  fetchAllCheckRuns,
+  collectCodeReviewFindings,
+  waitForCiChecks,
+  resolvePullRequestHeadSha,
+  assertRequiredChecksInWorkflows,
+} from './verify-gate.js';
+export type {
+  CiCommand,
+  CommandResult,
+  LocalVerifyOptions,
+  LocalVerifyResult,
+  CheckRunLike,
+  CheckGateOptions,
+  CheckGateOutcome,
+  CodeReviewInfo,
+} from './verify-gate.js';
+export {
   DEFAULT_TICKET_REPO,
+  buildRepairTask,
+  applyRepairFeedback,
   runGuardedTicket,
   runTicketDag,
   defaultTicketDag,
@@ -123,6 +150,7 @@ export type {
   CreateTicketRoleRuntimesOptions,
   EnsureGitHubPrInput,
   EnsureGitHubPrResult,
+  RepairFeedback,
 } from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';
 

@@ -18,12 +18,15 @@ import {
   createTicketRoleRuntimes,
   defaultTicketDag,
   ensureGitHubPullRequest,
+  resolvePullRequestHeadSha,
   resolveTicketRepo,
   runTicketDag,
   ticketBranchName,
+  waitForCiChecks,
 } from '@factory/sdk';
 import type {
   EventSink,
+  LocalVerifyResult,
   NotionClient,
   Runtime,
   RunStore,
@@ -45,6 +48,8 @@ export interface ProductionStorageFactories {
   ) => Map<string, Runtime>;
   createNotionClient?: () => NotionClient | null;
   fetchFn?: typeof fetch;
+  /** Injectable local CI verifier (real CI commands judged by exit codes). */
+  createVerifyLocal?: () => (() => Promise<LocalVerifyResult>) | undefined;
 }
 
 function resolveNotionClient(factories: ProductionStorageFactories = {}): NotionClient | null {
@@ -96,8 +101,59 @@ export async function runTicket(
   deps?: TicketDagDeps,
   factories: ProductionStorageFactories = {},
 ): Promise<TicketRunResult> {
-  const resolved = deps ?? await productionDeps(ticketId, factories);
-  const result = await runTicketDag(ticketId, resolved);
+  const resolved = deps ?? (await productionDeps(ticketId, factories));
+  const githubToken = process.env['GITHUB_TOKEN']?.trim();
+  const hasGitHub = Boolean(githubToken && resolved.repo && resolved.branch);
+
+  // When a GitHub PR flow is available, the CI gate runs AFTER the DAG but
+  // BEFORE the run is finalized `passed`, so a run is never recorded as passed
+  // before PR + GitHub CI checks pass.
+  let prInfo:
+    | { prUrl?: string; prNumber?: number; headSha?: string }
+    | undefined;
+  if (hasGitHub) {
+    const title = resolved.title?.trim() || `boty: ${ticketId}`;
+    const summary = await readSummaryFromTranscripts(ticketId, resolved.transcriptStore);
+    const pr = await ensureGitHubPullRequest({
+      repo: resolved.repo as string,
+      branch: resolved.branch as string,
+      ...(resolved.baseBranch !== undefined ? { baseBranch: resolved.baseBranch } : {}),
+      title,
+      body: buildPrBody(ticketId, title, summary),
+      token: githubToken as string,
+      ...(factories.fetchFn !== undefined ? { fetchFn: factories.fetchFn } : {}),
+    });
+
+    if (pr.prUrl) {
+      console.log(JSON.stringify({
+        ticketId,
+        prUrl: pr.prUrl,
+        prCreated: pr.created,
+        prReused: pr.reused,
+      }));
+      const notionClient = resolveNotionClient(factories);
+      if (notionClient) {
+        await notionClient.updateTicket(ticketId, {
+          status: 'PR open',
+          pr: pr.prUrl,
+          runId: ticketId,
+        });
+      }
+    }
+
+    prInfo = {
+      ...(pr.prUrl !== undefined ? { prUrl: pr.prUrl } : {}),
+      ...(pr.prNumber !== undefined ? { prNumber: pr.prNumber } : {}),
+      ...(pr.headSha !== undefined ? { headSha: pr.headSha } : {}),
+    };
+  }
+
+  // Local verification is explicit: injected via factories or provided in deps.
+  // It never runs implicitly against an arbitrary repoPath.
+  const verifyLocal = resolved.verifyLocal ?? factories.createVerifyLocal?.();
+  const dagDeps: TicketDagDeps =
+    verifyLocal === undefined ? resolved : { ...resolved, verifyLocal };
+  const result = await runTicketDag(ticketId, dagDeps);
   if (!result.started) {
     console.log(JSON.stringify({
       ticketId: result.ticketId,
@@ -120,40 +176,56 @@ export async function runTicket(
     return result;
   }
 
-  const githubToken = process.env['GITHUB_TOKEN']?.trim();
-  if (githubToken && resolved.repo && resolved.branch) {
-    const title = resolved.title?.trim() || `boty: ${ticketId}`;
-    const summary = await readSummaryFromTranscripts(ticketId, resolved.transcriptStore);
-    const pr = await ensureGitHubPullRequest({
-      repo: resolved.repo,
-      branch: resolved.branch,
-      ...(resolved.baseBranch !== undefined ? { baseBranch: resolved.baseBranch } : {}),
-      title,
-      body: buildPrBody(ticketId, title, summary),
-      token: githubToken,
+  if (!result.success) {
+    return result;
+  }
+
+  // The DAG succeeded locally. Never finalize `passed` before the GitHub CI
+  // check gate on the PR's exact head SHA has succeeded.
+  if (hasGitHub && prInfo?.prNumber !== undefined) {
+    const headSha =
+      prInfo.headSha ??
+      (await resolvePullRequestHeadSha(
+        resolved.repo as string,
+        prInfo.prNumber,
+        githubToken as string,
+        factories.fetchFn ?? globalThis.fetch,
+      ));
+    const gate = await waitForCiChecks({
+      repo: resolved.repo as string,
+      headSha,
+      prNumber: prInfo.prNumber,
+      token: githubToken as string,
       ...(factories.fetchFn !== undefined ? { fetchFn: factories.fetchFn } : {}),
     });
-
-    if (pr.prUrl) {
-      console.log(JSON.stringify({
-        ticketId: result.ticketId,
-        prUrl: pr.prUrl,
-        prCreated: pr.created,
-        prReused: pr.reused,
-      }));
-      const notionClient = resolveNotionClient(factories);
-      if (notionClient) {
-        await notionClient.updateTicket(ticketId, {
-          status: 'PR open',
-          pr: pr.prUrl,
-          runId: ticketId,
-        });
-      }
-      return { ...result, prUrl: pr.prUrl };
+    console.log(JSON.stringify({
+      ticketId,
+      ciGate: {
+        passed: gate.passed,
+        headSha: gate.headSha,
+        ...(gate.passed ? {} : { stoppedReason: gate.stoppedReason }),
+        codeReview: gate.codeReview,
+      },
+    }));
+    if (!gate.passed) {
+      await markRunFailed(resolved.runStore, ticketId);
+      return { started: true, ticketId, success: false, stoppedReason: gate.stoppedReason };
     }
+    await markRunPassed(resolved.runStore, ticketId);
+    return prInfo.prUrl !== undefined ? { ...result, prUrl: prInfo.prUrl } : result;
   }
 
   return result;
+}
+
+async function markRunPassed(runStore: RunStore | undefined, ticketId: string): Promise<void> {
+  if (!runStore) return;
+  await runStore.upsertRun(ticketId, { status: 'passed', finishedAt: new Date().toISOString() });
+}
+
+async function markRunFailed(runStore: RunStore | undefined, ticketId: string): Promise<void> {
+  if (!runStore) return;
+  await runStore.upsertRun(ticketId, { status: 'failed', finishedAt: new Date().toISOString() });
 }
 
 /**
