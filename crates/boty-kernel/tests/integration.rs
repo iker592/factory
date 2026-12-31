@@ -122,6 +122,51 @@ fn chat_tool_call_chunks(
     ]
 }
 
+/// Like `chat_tool_call_chunks`, but the usage block carries a router-billed
+/// `cost` (USD) so the kernel sees a billed cost far above the price table.
+fn chat_tool_call_chunks_billed(
+    call_id: &str,
+    command: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    billed_cost_usd: f64,
+) -> Vec<String> {
+    let args = json!({ "command": command }).to_string();
+    vec![
+        json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": { "name": "bash", "arguments": args }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        })
+        .to_string(),
+        json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": 0 },
+                "cost": billed_cost_usd
+            }
+        })
+        .to_string(),
+        "[DONE]".to_string(),
+    ]
+}
+
 fn chat_text_chunks(
     tokens: &[&str],
     prompt_tokens: u64,
@@ -699,6 +744,194 @@ async fn test_max_cost_usd_hard_limit() {
         e,
         KernelEvent::Done { stop_reason, .. } if stop_reason == "max_cost_usd"
     )));
+}
+
+/// 5a2. The cap counts each call at max(billed, computed): a model that bills
+/// $0.20 per call under a $0.25 cap must stop after the FIRST call.
+#[tokio::test]
+async fn test_cap_counts_router_billed_cost() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_tool_call_chunks_billed(
+            "call_billed",
+            "echo billed-turn",
+            1_000,
+            100,
+            0.20,
+        ))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let config = RunConfig {
+        base_url,
+        model: "Qwen/Qwen4-35B-A3B:primeintellect".to_string(),
+        max_cost_usd: Some(0.25),
+        max_turns: 10,
+        ..RunConfig::default()
+    };
+
+    let out = Kernel::new()
+        .run_task(
+            "sess-billed-cap",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do billed work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("billed cost cap stop should return Ok with stopped meta");
+
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        1,
+        "a $0.20 billed call under a $0.25 cap must stop after the first call"
+    );
+    assert_eq!(out.meta.turns, 1);
+    assert_eq!(out.meta.status, "stopped");
+    assert_eq!(out.meta.stop_reason.as_deref(), Some("max_cost_usd"));
+    assert!(
+        out.meta.total_cost_usd >= 0.20,
+        "the running total must count the billed cost, got {}",
+        out.meta.total_cost_usd
+    );
+}
+
+/// 5b. Worst-case check BEFORE the call: prompt tokens * input price +
+/// max_tokens (default 32_000) * output price must fit under max_cost_usd.
+#[tokio::test]
+async fn test_worst_case_check_refuses_call_before_it_happens() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_text_chunks(&["should never be called"], 10, 0, 5))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // Qwen output price is $0.36/M, so 32_000 default max_tokens alone is
+    // $0.01152 worst case: a $0.001 cap must refuse the call up front.
+    let config = RunConfig {
+        base_url,
+        model: "Qwen/Qwen4-35B-A3B:primeintellect".to_string(),
+        max_cost_usd: Some(0.001),
+        max_turns: 5,
+        ..RunConfig::default()
+    };
+
+    let out = Kernel::new()
+        .run_task(
+            "sess-worst-case",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("worst-case refusal should return Ok with stopped meta");
+
+    assert_eq!(out.meta.turns, 0);
+    assert_eq!(out.meta.status, "stopped");
+    assert_eq!(out.meta.stop_reason.as_deref(), Some("max_cost_usd"));
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        0,
+        "the refused call must never reach the provider"
+    );
+}
+
+/// 5b2. An unpriced model has no worst case, so a cost cap cannot be
+/// enforced: the call is refused instead of being sent blind.
+#[tokio::test]
+async fn test_unpriced_model_is_refused_when_max_cost_usd_is_set() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_text_chunks(&["should never be called"], 10, 0, 5))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let config = RunConfig {
+        base_url,
+        model: "some-org/Unpriced-Model-9000".to_string(),
+        max_cost_usd: Some(1.0),
+        max_turns: 5,
+        ..RunConfig::default()
+    };
+
+    let out = Kernel::new()
+        .run_task(
+            "sess-unpriced",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("unpriced refusal should return Ok with stopped meta");
+
+    assert_eq!(out.meta.turns, 0);
+    assert_eq!(out.meta.status, "stopped");
+    assert_eq!(out.meta.stop_reason.as_deref(), Some("max_cost_usd"));
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        0,
+        "an unpriced model must never be called when max_cost_usd is set"
+    );
+}
+
+/// 5c. max_tokens defaults to 32_000 in the request payload and in the
+/// worst-case calculation; an explicit max_tokens is honored.
+#[tokio::test]
+async fn test_max_tokens_defaults_to_32000() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_text_chunks(&["done"], 100, 0, 5))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let config = RunConfig {
+        base_url,
+        model: "Qwen/Qwen4-35B-A3B:primeintellect".to_string(),
+        max_cost_usd: Some(1.0),
+        max_turns: 2,
+        ..RunConfig::default()
+    };
+    assert_eq!(config.resolved_max_tokens(), 32_000);
+
+    Kernel::new()
+        .run_task(
+            "sess-max-tokens",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("run should succeed");
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs[0]["max_tokens"].as_u64(), Some(32_000));
 }
 
 /// 6. Concurrent SSE streaming + WebSocket + ticket auth enforcement + cancel.

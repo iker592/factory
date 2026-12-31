@@ -5,6 +5,7 @@ use crate::pricing::ModelPrice;
 pub const DEFAULT_BASE_URL: &str = "https://router.huggingface.co/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214:together";
 pub const DEFAULT_MAX_TURNS: u32 = 100;
+pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BASH_TIMEOUT_S: u64 = 120;
 
@@ -84,6 +85,11 @@ impl Default for RunConfig {
 }
 
 impl RunConfig {
+    /// Effective per-call output token ceiling: explicit `max_tokens` or 32_000.
+    pub fn resolved_max_tokens(&self) -> u32 {
+        self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)
+    }
+
     pub fn resolved_api_key(&self) -> Option<String> {
         if let Some(key) = &self.api_key {
             if !key.trim().is_empty() {

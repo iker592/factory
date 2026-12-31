@@ -155,6 +155,7 @@ export {
 export type { RunStore, RunSummaryDoc, RunStatus } from './storage-gcp.js';
 export type { BoardEvent as StorageBoardEvent, EventSink, TranscriptStore, StreamChunk } from './storage.js';
 export type { PricedCall, SpendDecision, ModelCallEvent, ModelCallEventData } from './hf-spend.js';
+export type { CostSource } from './spend-ledger.js';
 export type {
   TicketRunDeps,
   TicketDagDeps,

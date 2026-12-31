@@ -309,7 +309,9 @@ describe('productionDeps Firestore/GCS wiring', () => {
       },
     };
 
-    let capturedContext: { repo: string; branch: string; baseBranch: string; traceId?: string } | undefined;
+    let capturedContext:
+      | { repo: string; branch: string; baseBranch: string; traceId?: string; guard?: unknown }
+      | undefined;
     const checkedShas: string[] = [];
     const githubFetch = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -393,12 +395,12 @@ describe('productionDeps Firestore/GCS wiring', () => {
         success: true,
         prUrl: 'https://github.com/iker592/factory/pull/77',
       });
-      expect(capturedContext).toEqual({
-        repo: 'iker592/factory',
-        branch: 'boty/ticket-notion-page-123',
-        baseBranch: 'main',
-        traceId: expect.stringMatching(/^[0-9a-f]{32}$/) as string,
-      });
+      expect(capturedContext?.repo).toBe('iker592/factory');
+      expect(capturedContext?.branch).toBe('boty/ticket-notion-page-123');
+      expect(capturedContext?.baseBranch).toBe('main');
+      expect(capturedContext?.traceId).toMatch(/^[0-9a-f]{32}$/);
+      // The spend guard is handed to the runtimes so pods reserve their cost limit.
+      expect(capturedContext?.guard).toBeDefined();
       // The same trace id is persisted on runs/{runId} for Trace Explorer links.
       expect(runs.runs.get('notion-page-123')?.traceId).toBe(capturedContext?.traceId);
       // The mandatory GitHub CI gate ran against the PR head SHA.

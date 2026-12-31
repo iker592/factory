@@ -76,11 +76,11 @@ export const DEFAULT_ROLE_CONFIG: RoleConfig = {
     providerSuffix: ':primeintellect',
   },
   reviewer: {
-    model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+    model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
     runtime: 'boty',
     baseUrl: 'https://router.huggingface.co/v1',
     apiKeyEnvVar: 'HF_API_KEY',
-    providerSuffix: ':cohere',
+    providerSuffix: ':together',
   },
   fallback_coordinator: {
     model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',

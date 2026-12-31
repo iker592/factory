@@ -138,6 +138,7 @@ describe('GKE pod trace env vars', () => {
         ticketId: 'T-9',
         role: 'builder',
         task: 'Do work',
+        maxCostUsd: 0.25,
         traceId: TRACE_ID,
         runId: 'run-9',
       },
@@ -159,7 +160,7 @@ describe('GKE pod trace env vars', () => {
     const cfg = resolveGkeBotyConfig({ projectId: 'iker-factory', hfSecretName: 'boty-secrets' });
     const withTrace = buildBotyJobManifest(
       'boty-t10-builder-abcdef',
-      { ticketId: 'T-10', role: 'builder', task: 'Do work', traceId: TRACE_ID },
+      { ticketId: 'T-10', role: 'builder', task: 'Do work', maxCostUsd: 0.25, traceId: TRACE_ID },
       cfg,
     );
     const env = withTrace.spec.template.spec.containers[0]?.env ?? [];
@@ -167,7 +168,7 @@ describe('GKE pod trace env vars', () => {
 
     const withoutTrace = buildBotyJobManifest(
       'boty-t11-builder-abcdef',
-      { ticketId: 'T-11', role: 'builder', task: 'Do work' },
+      { ticketId: 'T-11', role: 'builder', task: 'Do work', maxCostUsd: 0.25 },
       cfg,
     );
     const env2 = withoutTrace.spec.template.spec.containers[0]?.env ?? [];

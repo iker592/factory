@@ -9,11 +9,14 @@ pub struct ModelPrice {
     pub cached_input_per_million: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
+    /// Cost reported by the HF router in `usage.cost`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_cost_usd: Option<f64>,
 }
 
 pub const QWEN4_35B_PRICE: ModelPrice = ModelPrice {
@@ -89,6 +92,7 @@ mod tests {
             input_tokens: 1_000_000,
             cached_tokens: 200_000,
             output_tokens: 500_000,
+            hf_cost_usd: None,
         };
         let qwen_base = calculate_cost_usd("Qwen/Qwen4-35B-A3B", usage, None);
         let qwen_suffixed = calculate_cost_usd("Qwen/Qwen4-35B-A3B:primeintellect", usage, None);

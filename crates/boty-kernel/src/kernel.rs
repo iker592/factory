@@ -10,7 +10,7 @@ use crate::bash::{clamp_timeout_s, run_bash, BashRequest};
 use crate::config::{ApiMode, RunConfig};
 use crate::events::KernelEvent;
 use crate::llm::{LlmClient, LlmError};
-use crate::pricing::calculate_cost_usd;
+use crate::pricing::{calculate_cost_usd, lookup_model_price};
 use crate::telemetry::{
     env_or, model_call_attributes, record_model_call_error, resolve_head_sha, resolve_trace_id,
     tool_call_attributes, RunTrace, Telemetry,
@@ -33,6 +33,12 @@ pub struct RunMeta {
     pub total_cached_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cost_usd: f64,
+    /// Sum of the HF router's own `usage.cost` values, when the provider reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_hf_cost_usd: Option<f64>,
+    /// cached input tokens / total input tokens for the whole run.
+    #[serde(default)]
+    pub cache_hit_rate: f64,
     pub elapsed_s: f64,
     pub status: String,
     pub stop_reason: Option<String>,
@@ -74,6 +80,8 @@ pub struct MeterSnapshot {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    pub hf_cost_usd: Option<f64>,
+    pub cache_hit_rate: f64,
     pub elapsed_s: f64,
 }
 
@@ -82,9 +90,56 @@ pub fn format_meter_line(m: &MeterSnapshot) -> String {
         Some(win) => format!("{}/{win}", m.context_tokens),
         None => format!("{}", m.context_tokens),
     };
+    let hf = match m.hf_cost_usd {
+        Some(c) => format!(" hf_cost=${c:.6}"),
+        None => String::new(),
+    };
     format!(
-        "[meter] turn={} ctx={ctx} in={} cached={} out={} cost=${:.6} elapsed={:.1}s",
-        m.turn, m.input_tokens, m.cached_tokens, m.output_tokens, m.cost_usd, m.elapsed_s
+        "[meter] turn={} ctx={ctx} in={} cached={} out={} cost=${:.6}{hf} cache_hit_rate={:.4} elapsed={:.1}s",
+        m.turn,
+        m.input_tokens,
+        m.cached_tokens,
+        m.output_tokens,
+        m.cost_usd,
+        m.cache_hit_rate,
+        m.elapsed_s
+    )
+}
+
+/// Rough prompt token estimate (4 characters per token) used for the
+/// worst-case cost check that runs BEFORE every model call.
+pub fn estimate_prompt_tokens(messages: &[Message]) -> u64 {
+    let chars: usize = messages
+        .iter()
+        .map(|m| {
+            let content = m.content.as_deref().unwrap_or("").len();
+            let calls: usize = m
+                .tool_calls
+                .as_ref()
+                .map(|tcs| {
+                    tcs.iter()
+                        .map(|tc| tc.function.name.len() + tc.function.arguments.len())
+                        .sum()
+                })
+                .unwrap_or(0);
+            content + calls + m.role.len()
+        })
+        .sum();
+    (chars as u64).div_ceil(4)
+}
+
+/// Worst-case USD cost of one model call: prompt tokens at the input price
+/// plus `max_tokens` at the output price. `None` when the model is unpriced.
+pub fn worst_case_call_cost_usd(
+    model: &str,
+    prompt_tokens: u64,
+    max_tokens: u32,
+    custom_override: Option<crate::pricing::ModelPrice>,
+) -> Option<f64> {
+    let price = lookup_model_price(model, custom_override)?;
+    Some(
+        (prompt_tokens as f64 / 1_000_000.0) * price.input_per_million
+            + (max_tokens as f64 / 1_000_000.0) * price.output_per_million,
     )
 }
 
@@ -220,6 +275,10 @@ impl Kernel {
         write_meta(&meta_path, &meta)?;
 
         let mut last_assistant_text = String::new();
+        // Largest router-billed cost seen for a single call so far. The
+        // worst-case check before each call must not assume the next call is
+        // cheaper than what the router has actually been billing us.
+        let mut max_billed_call_usd = 0.0_f64;
 
         loop {
             if cancel.is_cancelled() {
@@ -305,6 +364,40 @@ impl Kernel {
                     None
                 }
             };
+
+            // Worst-case check BEFORE the call: prompt tokens at the input
+            // price plus max_tokens (default 32_000) at the output price.
+            // An unpriced model has no worst case, so a cost cap cannot be
+            // enforced: refuse the call instead of sending it blind.
+            if let Some(cap) = config.max_cost_usd {
+                let prompt_tokens = estimate_prompt_tokens(&messages);
+                let max_tokens = config.resolved_max_tokens();
+                let worst = worst_case_call_cost_usd(
+                    &config.model,
+                    prompt_tokens,
+                    max_tokens,
+                    config.pricing,
+                );
+                let over_cap = match worst {
+                    // The next call can cost at least as much as the router has
+                    // billed for a call so far, so the worst case is the larger
+                    // of the price-table worst case and the observed billed cost.
+                    Some(worst) => meta.total_cost_usd + worst.max(max_billed_call_usd) > cap,
+                    None => true,
+                };
+                if over_cap {
+                    return finish_run(
+                        &meta_path,
+                        &result_path,
+                        &mut meta,
+                        started,
+                        "stopped",
+                        "max_cost_usd",
+                        &last_assistant_text,
+                        &on_event,
+                    );
+                }
+            }
 
             let model_started = Instant::now();
             let prompt_text = render_prompt_for_trace(&messages);
@@ -402,7 +495,14 @@ impl Kernel {
             };
 
             let model_latency_ms = model_started.elapsed().as_millis() as u64;
-            let turn_cost_usd = calculate_cost_usd(&config.model, resp.usage, config.pricing);
+            let computed_cost_usd = calculate_cost_usd(&config.model, resp.usage, config.pricing);
+            // A call is charged at max(billed, computed): the router-reported
+            // cost is what we actually pay, and the price table is the floor.
+            let billed_cost_usd = resp.usage.hf_cost_usd.unwrap_or(0.0);
+            let turn_cost_usd = computed_cost_usd.max(billed_cost_usd);
+            if billed_cost_usd > max_billed_call_usd {
+                max_billed_call_usd = billed_cost_usd;
+            }
             {
                 let response_text = resp.content.clone().unwrap_or_default();
                 for kv in model_call_attributes(
@@ -426,6 +526,14 @@ impl Kernel {
             meta.total_cached_tokens += resp.usage.cached_tokens;
             meta.total_output_tokens += resp.usage.output_tokens;
             meta.total_cost_usd += turn_cost_usd;
+            if let Some(hf_cost) = resp.usage.hf_cost_usd {
+                meta.total_hf_cost_usd = Some(meta.total_hf_cost_usd.unwrap_or(0.0) + hf_cost);
+            }
+            meta.cache_hit_rate = if meta.total_input_tokens == 0 {
+                0.0
+            } else {
+                meta.total_cached_tokens as f64 / meta.total_input_tokens as f64
+            };
             meta.elapsed_s = started.elapsed().as_secs_f64();
 
             if let Some(text) = &resp.content {
@@ -449,6 +557,8 @@ impl Kernel {
                 cached_tokens: meta.total_cached_tokens,
                 output_tokens: meta.total_output_tokens,
                 cost_usd: meta.total_cost_usd,
+                hf_cost_usd: resp.usage.hf_cost_usd,
+                cache_hit_rate: meta.cache_hit_rate,
                 elapsed_s: meta.elapsed_s,
             };
             let meter_line = format_meter_line(&meter);
@@ -461,6 +571,8 @@ impl Kernel {
                 cached_tokens: meta.total_cached_tokens,
                 output_tokens: meta.total_output_tokens,
                 cost_usd: meta.total_cost_usd,
+                hf_cost_usd: resp.usage.hf_cost_usd,
+                cache_hit_rate: meta.cache_hit_rate,
                 elapsed_s: meta.elapsed_s,
                 line: meter_line.clone(),
             });
@@ -714,6 +826,8 @@ fn load_or_init_meta(meta_path: &Path, session_id: &str, config: &RunConfig) -> 
         total_cached_tokens: 0,
         total_output_tokens: 0,
         total_cost_usd: 0.0,
+        total_hf_cost_usd: None,
+        cache_hit_rate: 0.0,
         elapsed_s: 0.0,
         status: "running".to_string(),
         stop_reason: None,
@@ -751,6 +865,7 @@ where
         stop_reason: stop_reason.to_string(),
         turns: meta.turns,
         total_cost_usd: meta.total_cost_usd,
+        cache_hit_rate: meta.cache_hit_rate,
         result_path: Some(result_path.display().to_string()),
         trace_id: meta.trace_id.clone(),
     });

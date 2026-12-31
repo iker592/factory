@@ -10,7 +10,10 @@ import {
   HF_PRICES,
   type TokenCounts,
 } from './hf-prices.js';
-import { DocumentSpendLedger } from './spend-ledger.js';
+import { DocumentSpendLedger, type CallCostLabel, type CostSource } from './spend-ledger.js';
+
+/** Hard ceiling for a single GKE pod's model spend. */
+export const DEFAULT_POD_MAX_COST_USD = 0.25;
 
 export interface PricedCall {
   model: string;
@@ -98,7 +101,30 @@ export interface ModelCallEventData {
   cachedInputTokens: number;
   /** USD cost for this call (EventSink / UI convention). */
   usd: number;
+  /** Cost reported by the HF router, when present, next to the computed cost. */
+  hfCostUsd?: number;
+  /** Where `usd` came from: the router bill or the price table. */
+  costSource: CostSource;
+  /** cached input tokens / total input tokens for this call. */
+  cacheHitRate: number;
 }
+
+export type PodCapDecision =
+  | {
+      allowed: true;
+      month: string;
+      /** min(podCapUsd, what's left under the monthly cap). */
+      maxCostUsd: number;
+      monthToDateUsd: number;
+      capUsd: number;
+    }
+  | {
+      allowed: false;
+      reason: 'budget_exceeded';
+      month: string;
+      monthToDateUsd: number;
+      capUsd: number;
+    };
 
 export interface ModelCallEvent extends BoardEvent {
   kind: 'model_call';
@@ -212,25 +238,85 @@ export class HfSpendGuard {
     };
   }
 
+  /**
+   * Reserve a pod's cost limit up front: min(podCapUsd, what's left under the
+   * monthly cap), where "what's left" = cap - month-to-date - outstanding
+   * reservations. Denied when nothing is left.
+   */
+  async reservePodCap(input: {
+    callId: string;
+    runId: string;
+    model: string;
+    podCapUsd?: number;
+  }): Promise<PodCapDecision> {
+    assertCallId(input.callId);
+    const podCapUsd = input.podCapUsd ?? DEFAULT_POD_MAX_COST_USD;
+    if (!Number.isFinite(podCapUsd) || podCapUsd <= 0) {
+      throw new Error('pod max cost must be a finite number greater than 0');
+    }
+    const month = utcMonthId(this.now());
+    const ts = this.now().toISOString();
+    const reserved = await this.ledger.reservePodCap({
+      month,
+      callId: input.callId,
+      capUsd: this.capUsd,
+      podCapUsd,
+      updatedAt: ts,
+      model: input.model,
+      runId: input.runId,
+    });
+    if (!reserved.ok) {
+      return {
+        allowed: false,
+        reason: 'budget_exceeded',
+        month,
+        monthToDateUsd: reserved.totalUsd,
+        capUsd: this.capUsd,
+      };
+    }
+    return {
+      allowed: true,
+      month,
+      maxCostUsd: reserved.maxCostUsd,
+      monthToDateUsd: reserved.totalUsd - reserved.reservedUsd,
+      capUsd: this.capUsd,
+    };
+  }
+
   async finishCall(input: {
     callId: string;
     runId: string;
     seq: number;
     nodeId?: string;
+    /** Cost reported by the HF router, when present. */
+    hfCostUsd?: number;
+    /** Cost already settled per call by the runtime, when known. */
+    costUsd?: number;
+    /** Where `costUsd` came from, when the runtime settled it. */
+    costSource?: CostSource;
   } & PricedCall): Promise<{ costUsd: number; monthToDateUsd: number; duplicate: boolean; event: ModelCallEvent }> {
     assertCallId(input.callId);
-    const costUsd = priceModelCall(input.model, input);
+    // A cost the runtime already settled per call wins; then a router-reported
+    // cost; only then fall back to the price table.
+    const costUsd = input.costUsd ?? input.hfCostUsd ?? priceModelCall(input.model, input);
+    // A router-reported cost is `hf_billed`; a price-table cost is `computed`.
+    const costSource: CostSource =
+      input.costSource ?? (input.hfCostUsd !== undefined ? 'hf_billed' : 'computed');
     const month = utcMonthId(this.now());
     const ts = this.now().toISOString();
     const settled = await this.ledger.settle({
       month,
       callId: input.callId,
       costUsd,
+      costSource,
       updatedAt: ts,
       inputTokens: input.inputTokens,
       outputTokens: input.outputTokens,
       cachedInputTokens: input.cachedInputTokens,
+      ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
     });
+    const cacheHitRate =
+      input.inputTokens === 0 ? 0 : input.cachedInputTokens / input.inputTokens;
     const data: ModelCallEventData = {
       ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
       model: input.model,
@@ -239,6 +325,9 @@ export class HfSpendGuard {
       outputTokens: input.outputTokens,
       cachedInputTokens: input.cachedInputTokens,
       usd: settled.costUsd,
+      ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
+      costSource,
+      cacheHitRate,
     };
     const event: ModelCallEvent = {
       runId: input.runId,
@@ -252,6 +341,33 @@ export class HfSpendGuard {
       await this.append(event);
     }
     return { costUsd: settled.costUsd, monthToDateUsd: settled.totalUsd, duplicate: settled.duplicate, event };
+  }
+
+  /**
+   * Settle a pod's actual cost against its up-front reservation and release
+   * the unused part (used when a GKE pod finishes, including on failure).
+   */
+  async settlePodCall(input: {
+    callId: string;
+    costUsd: number;
+    /** Defaults to `computed`: a pod's cost is tokens times the price table. */
+    costSource?: CostSource;
+    /** Cost reported by the HF router, when present. */
+    hfCostUsd?: number;
+    /** Per-call cost source labels for the pod, when known. */
+    callCosts?: CallCostLabel[];
+  }): Promise<void> {
+    assertCallId(input.callId);
+    const month = utcMonthId(this.now());
+    await this.ledger.settleReservation({
+      month,
+      callId: input.callId,
+      costUsd: input.costUsd,
+      costSource: input.costSource ?? 'computed',
+      ...(input.hfCostUsd !== undefined ? { hfCostUsd: input.hfCostUsd } : {}),
+      ...(input.callCosts !== undefined ? { callCosts: input.callCosts } : {}),
+      updatedAt: this.now().toISOString(),
+    });
   }
 
   async releaseCall(callId: string): Promise<void> {

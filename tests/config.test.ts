@@ -45,10 +45,10 @@ describe('Configuration', () => {
     it('should have correct reviewer config', () => {
       const config = DEFAULT_ROLE_CONFIG.reviewer;
       
-      expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
+      expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
-      expect(config.providerSuffix).toBe(':cohere');
+      expect(config.providerSuffix).toBe(':together');
     });
 
     it('should have correct fallback coordinator config', () => {
@@ -128,7 +128,7 @@ describe('Configuration', () => {
       expect(priced).toEqual([
         ['builder', 'together', 'together'],
         ['verifier', 'primeintellect', 'primeintellect'],
-        ['reviewer', 'cohere', 'cohere'],
+        ['reviewer', 'together', 'together'],
         ['fallback_coordinator', 'cohere', 'cohere'],
       ]);
     });

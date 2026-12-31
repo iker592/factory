@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import { promises as fs } from 'fs';
 import { dirname } from 'path';
 import type {
@@ -69,6 +70,10 @@ export class DagExecutor {
   }
 
   async execute(dag: DagSpec): Promise<DagExecutionResult> {
+    // Every execution gets its own attempt id: a repair attempt or a rerun in
+    // the same month must reserve a FRESH pod cap instead of reusing a call id
+    // that is already settled in the spend ledger.
+    const attemptId = randomBytes(16).toString('hex');
     const nodeExecutions = new Map<string, NodeExecution>();
     const events: DagExecutionEvent[] = [];
     const control: RunControl = { failed: false, halted: false, denial: null, seq: 0 };
@@ -112,7 +117,7 @@ export class DagExecutor {
         const node = dag.nodes.find(n => n.id === nodeId);
         if (!node) continue;
 
-        const promise = this.executeNode(node, nodeExecutions, events, dag, control)
+        const promise = this.executeNode(node, nodeExecutions, events, dag, control, attemptId)
           .then(() => {
             if (control.denial) {
               control.halted = true;
@@ -229,6 +234,7 @@ export class DagExecutor {
     events: DagExecutionEvent[],
     _dag: DagSpec,
     control: RunControl,
+    attemptId: string,
   ): Promise<void> {
     const execution = executions.get(node.id);
     if (!execution) return;
@@ -248,11 +254,13 @@ export class DagExecutor {
       return;
     }
 
-    const agent = this.createAgent(runtime, node);
     const spend = this.config.hfSpend;
-    
+
     for (let attempt = 1; attempt <= node.budget.maxAttempts; attempt++) {
-      const callId = spend ? `${spend.runId}:${node.id}:${attempt.toString()}` : '';
+      const callId = spend
+        ? `${spend.runId}:${node.id}:${attempt.toString()}:${attemptId}`
+        : '';
+      const agent = this.createAgent(runtime, node, callId);
       let reserved = false;
       if (spend) {
         const tokens = spend.nextCall ?? spend.guard.defaultTokens();
@@ -409,7 +417,12 @@ export class DagExecutor {
       inputTokens: usage.promptTokens,
       outputTokens: usage.completionTokens,
       cachedInputTokens: usage.cachedTokens ?? 0,
+      ...(usage.hfCostUsd !== undefined ? { hfCostUsd: usage.hfCostUsd } : {}),
+      ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}),
+      ...(usage.costSource !== undefined ? { costSource: usage.costSource } : {}),
     });
+    const cacheHitRate =
+      usage.promptTokens === 0 ? 0 : (usage.cachedTokens ?? 0) / usage.promptTokens;
     await this.postEvent(events, control, {
       timestamp: Date.now(),
       type: 'model_call',
@@ -422,11 +435,14 @@ export class DagExecutor {
         outputTokens: usage.completionTokens,
         cachedInputTokens: usage.cachedTokens ?? 0,
         usd: finished.costUsd,
+        ...(usage.hfCostUsd !== undefined ? { hfCostUsd: usage.hfCostUsd } : {}),
+        costSource: finished.event.data.costSource,
+        cacheHitRate,
       },
     });
   }
 
-  private createAgent(runtime: Runtime, _node: DagNode): DagAgent {
+  private createAgent(runtime: Runtime, _node: DagNode, callId: string): DagAgent {
     return {
       run: async (task: string, fileScope: string[], inputs: string[]): Promise<{
         success: boolean;
@@ -448,6 +464,7 @@ export class DagExecutor {
           messages: [
             { role: 'user' as const, content: userContent },
           ],
+          ...(callId.length > 0 ? { callId } : {}),
         };
         
         const response = await runtime.complete(request);

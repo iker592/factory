@@ -46,7 +46,7 @@ describe('RuntimeFactory', () => {
       
       expect(runtime).toBeInstanceOf(BotyRuntime);
       expect(runtime.getName()).toBe('boty');
-      expect(runtime.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
+      expect(runtime.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
     });
 
     it('should create Boty runtime for fallback coordinator', () => {

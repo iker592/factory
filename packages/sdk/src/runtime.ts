@@ -66,6 +66,18 @@ export interface RuntimeUsage {
   completionTokens: number;
   cachedTokens?: number;
   totalTokens: number;
+  /** Cost reported by the HF router, when present, next to the computed cost. */
+  hfCostUsd?: number;
+  /**
+   * Cost already settled per call at max(billed, computed) by the runtime
+   * (e.g. a GKE pod with mixed billed/unbilled calls). When present it is the
+   * cost to settle, not a re-derivation from the pod totals.
+   */
+  costUsd?: number;
+  /** Where `costUsd` came from. */
+  costSource?: 'hf_billed' | 'computed';
+  /** cached input tokens / total input tokens. */
+  cacheHitRate?: number;
 }
 
 export interface RuntimeCallErrorOptions {
@@ -114,6 +126,8 @@ export interface CompletionRequest {
   temperature?: number;
   maxTokens?: number;
   stream?: boolean;
+  /** Spend-ledger call id for this call (set by DagExecutor). */
+  callId?: string;
 }
 
 /**

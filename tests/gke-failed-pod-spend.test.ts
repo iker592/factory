@@ -64,6 +64,19 @@ class MemoryEvents implements EventSink {
   }
 }
 
+
+/** Call ids are keyed by a unique attempt id, so look the call doc up by prefix. */
+function findCallDoc(
+  db: MemorySpendDb,
+  prefix: string,
+): { path: string; doc: Record<string, unknown> } | undefined {
+  const base = spendCallPath(MONTH, prefix);
+  for (const [path, doc] of db.docs) {
+    if (path === base || path.startsWith(`${base}:`)) return { path, doc };
+  }
+  return undefined;
+}
+
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const testDir = join(tmpdir(), `gke-spend-${randomBytes(4).toString('hex')}`);
   await fs.mkdir(testDir, { recursive: true });
@@ -177,7 +190,7 @@ describe('GKE failed pod spend accounting', () => {
       expect(result.nodeExecutions.get('builder')?.error).toBe('git push failed');
 
       const monthDoc = db.docs.get(spendMonthPath(MONTH));
-      const callDoc = db.docs.get(spendCallPath(MONTH, 'ticket-push-fail:builder:1'));
+      const callDoc = findCallDoc(db, 'ticket-push-fail:builder:1')?.doc;
       expect(monthDoc?.['totalUsd']).toBeCloseTo(expectedCost, 8);
       expect(callDoc).toMatchObject({
         state: 'settled',
@@ -371,7 +384,7 @@ describe('GKE failed pod spend accounting', () => {
       expect(callOrder.indexOf('get_logs')).toBeLessThan(callOrder.indexOf('delete_job'));
 
       expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(expectedCost, 8);
-      expect(db.docs.get(spendCallPath(MONTH, 'ticket-to-logs:builder:1'))).toMatchObject({
+      expect(findCallDoc(db, 'ticket-to-logs:builder:1')?.doc).toMatchObject({
         state: 'settled',
         inputTokens: 25_000,
         outputTokens: 900,
@@ -447,7 +460,7 @@ describe('GKE failed pod spend accounting', () => {
         expect(deletedUrls).toHaveLength(1);
 
         expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(reservedEstimate, 8);
-        expect(db.docs.get(spendCallPath(MONTH, `ticket-to-${mode}:builder:1`))).toMatchObject({
+        expect(findCallDoc(db, `ticket-to-${mode}:builder:1`)?.doc).toMatchObject({
           state: 'reserved',
           usageUnknown: true,
           reservedUsd: reservedEstimate,
@@ -492,7 +505,7 @@ describe('GKE failed pod spend accounting', () => {
       expect(result.nodeExecutions.get('builder')?.error).toContain('Kubernetes create Job failed (403)');
 
       expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(0, 8);
-      expect(db.docs.get(spendCallPath(MONTH, 'ticket-403:builder:1'))).toBeUndefined();
+      expect(findCallDoc(db, 'ticket-403:builder:1')).toBeUndefined();
     });
   });
 
@@ -557,7 +570,8 @@ describe('GKE failed pod spend accounting', () => {
       expect(result.nodeExecutions.get('builder')?.error).toBe('OOMKilled');
 
       expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(reservedEstimate, 8);
-      expect(db.docs.get(spendCallPath(MONTH, 'ticket-oom:builder:1'))).toMatchObject({
+      const oomCall = findCallDoc(db, 'ticket-oom:builder:1');
+      expect(oomCall?.doc).toMatchObject({
         state: 'reserved',
         usageUnknown: true,
         usageUnknownReason: 'gke_job_failed_without_meter',
@@ -565,7 +579,7 @@ describe('GKE failed pod spend accounting', () => {
       });
 
       // Calling releaseCall afterwards must not delete an unknown-usage reservation
-      await guard.releaseCall('ticket-oom:builder:1');
+      await guard.releaseCall(oomCall?.path.split('/').pop() ?? 'ticket-oom:builder:1');
       expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(reservedEstimate, 8);
 
       // The kept reservation still counts against the cap for subsequent calls
@@ -655,7 +669,7 @@ describe('GKE failed pod spend accounting', () => {
       expect(finishSpy).toHaveBeenCalledTimes(1);
       expect(events.events.filter(e => e.kind === 'model_call')).toHaveLength(1);
       expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(expectedCost, 8);
-      expect(db.docs.get(spendCallPath(MONTH, 'ticket-ok:builder:1'))).toMatchObject({
+      expect(findCallDoc(db, 'ticket-ok:builder:1')?.doc).toMatchObject({
         state: 'settled',
         inputTokens: 10_000,
         outputTokens: 500,
