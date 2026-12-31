@@ -158,7 +158,7 @@ describe('Req 1 — runner liveness (real child process)', () => {
     expect(outcome.stdout).toContain('"nodeStatus":"success"');
     expect(outcome.stdout).toContain('settled output');
     expect(outcome.code).toBe(0);
-  }, 60_000);
+  });
 
   it('stays alive until the DAG settles and exits non-zero on failure', async () => {
     const outcome = await runLivenessChild('fail');
@@ -168,7 +168,7 @@ describe('Req 1 — runner liveness (real child process)', () => {
     expect(outcome.stdout).toContain('"success":false');
     expect(outcome.stdout).toContain('"nodeStatus":"failed"');
     expect(outcome.code).not.toBe(0);
-  }, 60_000);
+  });
 });
 
 // ---------------------------------------------------------------------------
