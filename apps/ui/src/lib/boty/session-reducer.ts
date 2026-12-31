@@ -92,6 +92,8 @@ export interface DoneSnapshot {
   turns: number;
   totalCostUsd: number;
   resultPath: string | null;
+  /** 32-char lowercase hex Cloud Trace id for this kernel run, when present. */
+  traceId?: string;
 }
 
 export interface BotySessionState {
@@ -348,6 +350,9 @@ function applyKernelEvent(
           turns: event.turns,
           totalCostUsd: event.total_cost_usd,
           resultPath: event.result_path,
+          ...(typeof event.trace_id === 'string' && event.trace_id.length > 0
+            ? { traceId: event.trace_id }
+            : {}),
         },
       };
     }

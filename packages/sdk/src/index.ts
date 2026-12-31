@@ -41,7 +41,16 @@ export { StreamWriter, StreamReader } from './streaming.js';
 export { BudgetGuard, BudgetExceededError, estimateCost } from './usage.js';
 export { DEFAULT_ROLE_CONFIG, loadRoleConfig, getModelConfig, validateApiKeys } from './config.js';
 
-export type { Runtime, RuntimeMessage, CompletionRequest, CompletionResponse, StreamEvent } from './runtime.js';
+export { RuntimeCallError } from './runtime.js';
+export type {
+  Runtime,
+  RuntimeMessage,
+  RuntimeUsage,
+  RuntimeCallErrorOptions,
+  CompletionRequest,
+  CompletionResponse,
+  StreamEvent,
+} from './runtime.js';
 export type { SwarmRole, ModelConfig, RoleConfig } from './config.js';
 export type { UsageRecord } from './usage.js';
 export { HF_PRICES, DEFAULT_HF_MONTHLY_CAP_USD } from './hf-prices.js';
@@ -53,7 +62,35 @@ export {
   wouldPassCap,
 } from './hf-spend.js';
 export {
+  REQUIRED_CI_CHECKS,
+  CODE_REVIEW_CHECK_NAME,
+  ciCommands,
+  runCiCommand,
+  runLocalVerification,
+  groupGithubActionsChecks,
+  isRunPassed,
+  judgeCheckRuns,
+  fetchAllCheckRuns,
+  collectCodeReviewFindings,
+  waitForCiChecks,
+  resolvePullRequestHeadSha,
+  assertRequiredChecksInWorkflows,
+} from './verify-gate.js';
+export type {
+  CiCommand,
+  CommandResult,
+  LocalVerifyOptions,
+  LocalVerifyResult,
+  CheckRunLike,
+  CheckGateOptions,
+  CheckGateOutcome,
+  CodeReviewInfo,
+} from './verify-gate.js';
+export {
   DEFAULT_TICKET_REPO,
+  generateTraceId,
+  buildRepairTask,
+  applyRepairFeedback,
   runGuardedTicket,
   runTicketDag,
   defaultTicketDag,
@@ -79,6 +116,7 @@ export {
   DEFAULT_GKE_PROJECT_ID,
   DEFAULT_GKE_NAMESPACE,
   DEFAULT_BOTY_KERNEL_IMAGE,
+  DEFAULT_LOG_READ_TIMEOUT_MS,
 } from './gke-boty-runner.js';
 export type {
   GkeBotyRunnerConfig,
@@ -91,6 +129,19 @@ export type {
   K8sJobResponse,
   ParsedBotyLogs,
 } from './gke-boty-runner.js';
+export {
+  exportVerifyCheckSpans,
+  buildVerifyCheckOtlpPayload,
+  redactSecrets,
+  isValidTraceId,
+  TRACE_SERVICE_NAME,
+  DEFAULT_TELEMETRY_ENDPOINT,
+  METADATA_TOKEN_URL,
+} from './otel-trace.js';
+export type {
+  VerifyCheckSpanInput,
+  ExportVerifyCheckSpansOptions,
+} from './otel-trace.js';
 export { createFirestoreSpendLedger } from './spend-firestore.js';
 export {
   FirestoreEventSink,
@@ -104,6 +155,7 @@ export {
 export type { RunStore, RunSummaryDoc, RunStatus } from './storage-gcp.js';
 export type { BoardEvent as StorageBoardEvent, EventSink, TranscriptStore, StreamChunk } from './storage.js';
 export type { PricedCall, SpendDecision, ModelCallEvent, ModelCallEventData } from './hf-spend.js';
+export type { CostSource } from './spend-ledger.js';
 export type {
   TicketRunDeps,
   TicketDagDeps,
@@ -113,6 +165,7 @@ export type {
   CreateTicketRoleRuntimesOptions,
   EnsureGitHubPrInput,
   EnsureGitHubPrResult,
+  RepairFeedback,
 } from './ticket-runner.js';
 export type { TranscriptEntry } from './streaming.js';
 

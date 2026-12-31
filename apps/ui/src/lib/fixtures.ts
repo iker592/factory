@@ -8,6 +8,8 @@ type Timed<T> = [offset: number, item: T];
 interface Fixture {
   id: string;
   live?: boolean;
+  /** 32-char lowercase hex Cloud Trace id for this fixture run. */
+  traceId?: string;
   events: Timed<Payload<BoardEvent>>[];
   streams: Record<string, Timed<Payload<StreamChunk, 'nodeId'>>[]>;
 }
@@ -41,6 +43,7 @@ const liveDag: DagSpec = {
 export const fixtures: Fixture[] = [
   {
     id: 'passing',
+    traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
     events: [
       [0, { kind: 'run.queued', requestId: 'req-1', repo: 'factory/catalog', title: 'Add catalog filters' }],
       [100, { kind: 'dag.submitted', dag: passingDag }],
@@ -82,6 +85,7 @@ export const fixtures: Fixture[] = [
   },
   {
     id: 'failed',
+    traceId: '0af7651916cd43dd8448eb211c80319c',
     events: [
       [0, { kind: 'run.queued', requestId: 'req-2', repo: 'factory/catalog', title: 'Migrate inventory indexing' }],
       [500, { kind: 'dag.rejected', reasons: ['Builder file scopes overlap.'] }],
@@ -92,6 +96,7 @@ export const fixtures: Fixture[] = [
   {
     id: 'live',
     live: true,
+    traceId: 'b7ad6b7169203331e4b1a2c3d4e5f601',
     events: [
       [0, { kind: 'run.queued', requestId: 'req-3', repo: 'factory/catalog', title: 'Improve search empty states' }],
       [0, { kind: 'dag.submitted', dag: liveDag }],

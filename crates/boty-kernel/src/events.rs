@@ -38,6 +38,12 @@ pub enum KernelEvent {
         cached_tokens: u64,
         output_tokens: u64,
         cost_usd: f64,
+        /// HF router reported cost for this call, when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hf_cost_usd: Option<f64>,
+        /// cached input tokens / total input tokens for the run so far.
+        #[serde(default)]
+        cache_hit_rate: f64,
         elapsed_s: f64,
         line: String,
     },
@@ -53,7 +59,11 @@ pub enum KernelEvent {
         stop_reason: String,
         turns: u32,
         total_cost_usd: f64,
+        #[serde(default)]
+        cache_hit_rate: f64,
         result_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
     },
     Error {
         message: String,

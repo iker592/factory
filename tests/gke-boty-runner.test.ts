@@ -20,6 +20,7 @@ import { DagValidator } from '../packages/sdk/src/dag-validator.js';
 import { HfSpendGuard } from '../packages/sdk/src/hf-spend.js';
 import { DocumentSpendLedger, MemorySpendDb } from '../packages/sdk/src/spend-ledger.js';
 import { HF_PRICES } from '../packages/sdk/src/hf-prices.js';
+import { REQUIRED_CI_CHECKS } from '../packages/sdk/src/verify-gate.js';
 import { productionDeps, runTicket } from '../packages/cli/src/run-ticket.js';
 import type { BoardEvent, EventSink, StreamChunk, TranscriptStore } from '../packages/sdk/src/storage.js';
 import type { RunStore, RunSummaryDoc } from '../packages/sdk/src/storage-gcp.js';
@@ -87,6 +88,7 @@ describe('GKE boty job manifest & log parsing', () => {
         role: 'builder',
         task: 'Fix the bug',
         model: 'Qwen/Qwen4-35B-A3B',
+        maxCostUsd: 0.25,
         timeoutMs: 120_000,
       },
       cfg,
@@ -140,6 +142,7 @@ describe('GKE boty job manifest & log parsing', () => {
         role: 'builder',
         task: 'Implement feature',
         model: 'Qwen/Qwen4-35B-A3B:primeintellect',
+        maxCostUsd: 0.25,
         repo: 'iker592/factory',
         branch: 'boty/ticket-t-2',
       },
@@ -183,6 +186,7 @@ describe('GKE boty job manifest & log parsing', () => {
         ticketId: 'T-3',
         role: 'verifier',
         task: 'Verify feature',
+        maxCostUsd: 0.25,
         repo: 'iker592/factory',
         branch: 'boty/ticket-t-3',
         baseBranch: 'develop',
@@ -196,6 +200,72 @@ describe('GKE boty job manifest & log parsing', () => {
     expect(container?.env.find(e => e.name === 'GITHUB_TOKEN')?.valueFrom?.secretKeyRef.name).toBe(
       'custom-gh-secret',
     );
+  });
+
+  it('carries mode in BOTY_CONFIG: standard by default, freehand when BOTY_MODE=freehand', () => {
+    const cfg = resolveGkeBotyConfig({ hfSecretName: 'boty-secrets' });
+    const req = {
+      ticketId: 'T-4',
+      role: 'builder',
+      task: 'Fix the bug',
+      maxCostUsd: 0.25,
+    };
+    const previous = process.env['BOTY_MODE'];
+    const readMode = (): unknown => {
+      const manifest = buildBotyJobManifest('boty-t4-builder-aabbcc', req, cfg);
+      const env = manifest.spec.template.spec.containers[0]?.env ?? [];
+      const parsed = JSON.parse(env.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
+        mode?: unknown;
+      };
+      return parsed.mode;
+    };
+    try {
+      delete process.env['BOTY_MODE'];
+      expect(readMode()).toBe('standard');
+      process.env['BOTY_MODE'] = 'freehand';
+      expect(readMode()).toBe('freehand');
+      process.env['BOTY_MODE'] = 'standard';
+      expect(readMode()).toBe('standard');
+    } finally {
+      if (previous === undefined) delete process.env['BOTY_MODE'];
+      else process.env['BOTY_MODE'] = previous;
+    }
+  });
+
+  it('rejects an invalid BOTY_MODE before any pod is created', async () => {
+    const createCalls: string[] = [];
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST') createCalls.push(url);
+      return Promise.resolve(textResponse('unexpected call', 500));
+    });
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+
+    const previous = process.env['BOTY_MODE'];
+    try {
+      for (const bad of ['', '   ', 'bogus', 'standrad']) {
+        process.env['BOTY_MODE'] = bad;
+        await expect(
+          runner.runJob({
+            ticketId: 'T-5',
+            role: 'builder',
+            task: 'Fix the bug',
+            maxCostUsd: 0.25,
+          }),
+        ).rejects.toThrow(/BOTY_MODE/);
+      }
+    } finally {
+      if (previous === undefined) delete process.env['BOTY_MODE'];
+      else process.env['BOTY_MODE'] = previous;
+    }
+    expect(createCalls).toEqual([]);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 
   it('parses JSONL KernelEvent stdout into output, usage, and metadata', () => {
@@ -270,6 +340,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'BOTY-3',
       role: 'builder',
       task: 'Run tests',
+      maxCostUsd: 0.25,
       timeoutMs: 5_000,
     });
 
@@ -316,6 +387,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'disc-1',
       role: 'verifier',
       task: 'Verify build',
+      maxCostUsd: 0.25,
     });
 
     expect(result.status).toBe('succeeded');
@@ -380,6 +452,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'fail-1',
       role: 'builder',
       task: 'Broken task',
+      maxCostUsd: 0.25,
     });
 
     expect(result.status).toBe('failed');
@@ -418,6 +491,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
       ticketId: 'slow-1',
       role: 'builder',
       task: 'Hang forever',
+      maxCostUsd: 0.25,
       timeoutMs: 30,
     });
 
@@ -439,7 +513,7 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
     });
 
     await expect(
-      runner.runJob({ ticketId: 'err-1', role: 'builder', task: 'Do work' }),
+      runner.runJob({ ticketId: 'err-1', role: 'builder', task: 'Do work', maxCostUsd: 0.25 }),
     ).rejects.toThrow(/Kubernetes create Job failed \(403\)/);
   });
 });
@@ -493,8 +567,8 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     expect(runtimes.get('reviewer')).toBeInstanceOf(GkeBotyRuntime);
     expect(runtimes.get('builder')?.getName()).toBe('gke-boty');
     // getModel() stays un-suffixed so HfSpendGuard priceModelCall() matches HF_PRICES.models
-    expect(runtimes.get('builder')?.getModel()).toBe('Qwen/Qwen4-35B-A3B');
-    expect(runtimes.get('reviewer')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
+    expect(runtimes.get('builder')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
+    expect(runtimes.get('reviewer')?.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
 
     await runtimes.get('builder')?.complete({ messages: [{ role: 'user', content: 'build' }] });
     await runtimes.get('reviewer')?.complete({ messages: [{ role: 'user', content: 'review' }] });
@@ -503,7 +577,7 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     const builderCfg = JSON.parse(builderEnv.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
       model?: string;
     };
-    expect(builderCfg.model).toBe('Qwen/Qwen4-35B-A3B:primeintellect');
+    expect(builderCfg.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214:together');
     expect(builderEnv.find(e => e.name === 'BOTY_REPO')?.value).toBe('iker592/factory');
     expect(builderEnv.find(e => e.name === 'BOTY_BRANCH')?.value).toBe('boty/ticket-ticket-gke');
 
@@ -511,7 +585,7 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
     const reviewerCfg = JSON.parse(reviewerEnv.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
       model?: string;
     };
-    expect(reviewerCfg.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017:cohere');
+    expect(reviewerCfg.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214:together');
   });
 
   it('runs a full ticket DAG via productionDeps when BOTY_EXECUTION_MODE=gke', async () => {
@@ -523,8 +597,13 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
       ...originalEnv,
       BOTY_EXECUTION_MODE: 'gke',
       GKE_CLUSTER_ENDPOINT: 'https://gke.test.local',
+      // The fail-closed GitHub CI gate requires a token; the mocked fetchFn
+      // below serves the PR + check-runs responses so no live API is called.
+      GITHUB_TOKEN: 'ghp_fake_token',
       BOARD_PATH: join(testDir, 'board.jsonl'),
       REPO_PATH: testDir,
+      // No Notion in tests: productionDeps must not hit the real API.
+      NOTION_TOKEN: '',
     };
 
     const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -550,6 +629,42 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
       }
       if (method === 'GET' && url.includes('/pods/pod-ok/log')) {
         return Promise.resolve(textResponse(sampleKernelLogs()));
+      }
+      // GitHub CI gate mocks: branch exists, no open PR yet, PR created on
+      // HEAD_SHA, fresh head SHA resolves to HEAD_SHA, all six checks green.
+      if (method === 'GET' && url.includes('/compare/main...boty/ticket-ticket-gke-e2e')) {
+        return Promise.resolve(jsonResponse({ ahead_by: 1 }));
+      }
+      if (method === 'GET' && url.includes('/pulls?state=open')) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (method === 'POST' && url === 'https://api.github.com/repos/iker592/factory/pulls') {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              html_url: 'https://github.com/iker592/factory/pull/78',
+              number: 78,
+              head: { sha: 'abc123def456' },
+            },
+            201,
+          ),
+        );
+      }
+      if (method === 'GET' && url.includes('/pulls/78')) {
+        return Promise.resolve(jsonResponse({ head: { sha: 'abc123def456' } }));
+      }
+      if (method === 'GET' && url.includes('/commits/abc123def456/check-runs')) {
+        const checkRuns = REQUIRED_CI_CHECKS.map((name, index) => ({
+          id: 1000 + index,
+          name,
+          status: 'completed',
+          conclusion: 'success',
+          app: { slug: 'github-actions' },
+          check_suite: { id: 100 },
+          started_at: '2026-12-22T00:00:00Z',
+          completed_at: '2026-12-22T00:05:00Z',
+        }));
+        return Promise.resolve(jsonResponse({ check_runs: checkRuns }));
       }
       return Promise.resolve(textResponse('not found', 404));
     });
@@ -603,8 +718,15 @@ describe('BOTY_EXECUTION_MODE=gke wiring', () => {
           createTicketRoleRuntimes(id, { executionMode: 'gke', gkeRunner }),
       });
 
-      const result = await runTicket('ticket-gke-e2e', deps);
-      expect(result).toEqual({ started: true, ticketId: 'ticket-gke-e2e', success: true });
+      // Route the fail-closed GitHub CI gate through the mocked fetchFn too.
+      const result = await runTicket('ticket-gke-e2e', deps, { fetchFn: fetchFn as unknown as typeof fetch });
+      // The PR is opened after the build, so a successful result carries its URL.
+      expect(result).toEqual({
+        started: true,
+        ticketId: 'ticket-gke-e2e',
+        success: true,
+        prUrl: 'https://github.com/iker592/factory/pull/78',
+      });
       expect(runs.get('ticket-gke-e2e')?.status).toBe('passed');
       expect(transcripts.has('ticket-gke-e2e/builder')).toBe(true);
       expect(transcripts.has('ticket-gke-e2e/verifier')).toBe(true);

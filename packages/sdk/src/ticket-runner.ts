@@ -21,8 +21,16 @@ import {
   type GkeBotyRunnerConfig,
 } from './gke-boty-runner.js';
 import type { NotionTicket } from './notion-client.js';
+import {
+  REQUIRED_CI_CHECKS,
+  runLocalVerification,
+  type CheckGateOutcome,
+  type LocalVerifyResult,
+} from './verify-gate.js';
 import type { EventSink, TranscriptStore } from './storage.js';
 import type { RunStore, RunSummaryDoc } from './storage-gcp.js';
+import { randomBytes } from 'crypto';
+import { exportVerifyCheckSpans, type VerifyCheckSpanInput } from './otel-trace.js';
 
 export const DEFAULT_TICKET_REPO = 'iker592/factory';
 const GITHUB_OWNER_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -61,6 +69,14 @@ export function ticketBranchName(ticketId: string): string {
   return `boty/ticket-${sanitizeK8sName(ticketId, 32)}`;
 }
 
+/**
+ * Generate one 32-char lowercase hex trace id per ticket run.
+ * Every pod of the ticket (builder/verifier/reviewer) shares this ONE trace.
+ */
+export function generateTraceId(): string {
+  return randomBytes(16).toString('hex');
+}
+
 export interface CreateTicketRoleRuntimesOptions {
   executionMode?: BotyExecutionMode;
   gkeConfig?: GkeBotyRunnerConfig;
@@ -69,6 +85,14 @@ export interface CreateTicketRoleRuntimesOptions {
   branch?: string;
   baseBranch?: string;
   githubSecretName?: string;
+  /** 32-char lowercase hex trace id shared by every pod of the ticket run. */
+  traceId?: string;
+  /** Run id recorded on the pod (defaults to the ticket id). */
+  runId?: string;
+  /** Spend guard used to reserve each pod's cost limit up front. */
+  guard?: HfSpendGuard;
+  /** Per-pod cost ceiling (default $0.25, further limited by what's left). */
+  podMaxCostUsd?: number;
 }
 
 /**
@@ -104,6 +128,12 @@ export function createTicketRoleRuntimes(
             ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
             ...(options.githubSecretName !== undefined
               ? { githubSecretName: options.githubSecretName }
+              : {}),
+            ...(options.traceId !== undefined ? { traceId: options.traceId } : {}),
+            ...(options.runId !== undefined ? { runId: options.runId } : {}),
+            ...(options.guard !== undefined ? { guard: options.guard } : {}),
+            ...(options.podMaxCostUsd !== undefined
+              ? { podMaxCostUsd: options.podMaxCostUsd }
               : {}),
           }),
         ];
@@ -143,6 +173,29 @@ export interface TicketDagDeps {
   transcriptStore?: TranscriptStore;
   /** When set, runs/{runId} is upserted at start and finish. */
   runStore?: RunStore;
+  /** Optional GitHub CI gate hook (check runs on the PR's exact head SHA). */
+  verifyCi?: (
+    ticketId: string,
+    onPrUrl?: (prUrl: string) => void,
+  ) => Promise<CheckGateOutcome>;
+  /** Called when the GitHub CI gate opened/reused a PR, so runTicket can surface prUrl. */
+  onPrUrl?: (prUrl: string) => void;
+  /** Max repair attempts when local verification or CI checks fail (default 2). */
+  maxRepairAttempts?: number;
+  /** Injectable local CI verifier (runs the real CI commands when provided). */
+  verifyLocal?: () => Promise<LocalVerifyResult>;
+  /**
+   * Optional 32-char lowercase hex trace id for this ticket run. When omitted
+   * one is generated per run and persisted on runs/{runId} so factory-ui can
+   * link straight to Cloud Trace Explorer.
+   */
+  traceId?: string;
+  /**
+   * When true, runLocalVerification executes the real CI commands in repoPath.
+   * Local verification ONLY runs when explicitly enabled (verifyLocal provided
+   * or verifyLocalCi set); unit tests with temp repoPaths stay unaffected.
+   */
+  verifyLocalCi?: boolean;
 }
 
 export type TicketRunResult =
@@ -151,7 +204,11 @@ export type TicketRunResult =
       started: true;
       ticketId: string;
       success: false;
-      stoppedReason?: 'budget_exceeded' | 'dag_failed';
+      stoppedReason?:
+        | 'budget_exceeded'
+        | 'dag_failed'
+        | 'ci_timeout'
+        | 'ci_failed';
     }
   | {
       started: false;
@@ -178,10 +235,117 @@ export async function runGuardedTicket(ticketId: string, deps: TicketRunDeps): P
   return { started: true, ticketId, success: true };
 }
 
+export interface RepairFeedback {
+  attempt: number;
+  source: 'local_verification' | 'github_ci';
+  failedChecks: string[];
+  errorOutput: string;
+}
+
+/** Feed failing checks + error output back to the builder in the next prompt. */
+export function buildRepairTask(baseTask: string, feedback: RepairFeedback): string {
+  return [
+    baseTask,
+    '',
+    `## Repair attempt ${feedback.attempt}`,
+    `The previous verification failed (${feedback.source}). Fix these failing checks:`,
+    ...feedback.failedChecks.map(name => `- ${name}`),
+    '',
+    'Error output:',
+    '```',
+    feedback.errorOutput.slice(0, 4000),
+    '```',
+    'Fix the failures, re-run the real CI commands locally, and commit.',
+  ].join('\n');
+}
+
+/** Rebuild the DAG with repair feedback injected into the builder task. */
+export function applyRepairFeedback(dag: DagSpec, feedback: RepairFeedback): DagSpec {
+  return {
+    ...dag,
+    nodes: dag.nodes.map(node =>
+      node.id === 'builder' ? { ...node, task: buildRepairTask(node.task, feedback) } : node,
+    ),
+  };
+}
+
+function localFailureSummary(result: LocalVerifyResult): string {
+  // Preserve BOTH stdout and stderr: mypy writes its type errors to stdout,
+  // so dropping stdout whenever stderr is non-empty would hide real failures.
+  return result.failures
+    .map(failure => {
+      const output = [failure.stdout, failure.stderr].filter(Boolean).join('\n');
+      return `$ ${failure.command} (exit ${failure.exitCode})\n${output}`;
+    })
+    .join('\n\n')
+    .slice(0, 8000);
+}
+
 /**
  * Admit the ticket, then execute its DAG on a DagExecutor that carries hfSpend.
  * success is false when the DAG fails or stops for budget_exceeded.
  */
+async function executeTicketDag(
+  ticketId: string,
+  deps: TicketDagDeps,
+  dag: DagSpec,
+): Promise<Awaited<ReturnType<DagExecutor['execute']>>> {
+  return await new DagExecutor({
+    repoPath: deps.repoPath,
+    boardPath: deps.boardPath,
+    roleRuntimes: deps.roleRuntimes,
+    runId: ticketId,
+    ...(deps.eventSink !== undefined ? { eventSink: deps.eventSink } : {}),
+    ...(deps.transcriptStore !== undefined ? { transcriptStore: deps.transcriptStore } : {}),
+    hfSpend: {
+      guard: deps.guard,
+      runId: ticketId,
+      nextCall: {
+        inputTokens: deps.nextCall.inputTokens,
+        outputTokens: deps.nextCall.outputTokens,
+        cachedInputTokens: deps.nextCall.cachedInputTokens,
+      },
+    },
+  }).execute(dag);
+}
+
+/**
+ * Fail-safe verify/CI check span export: never throws, never slows a run.
+ * Errors are swallowed so telemetry can never fail a ticket.
+ */
+async function exportVerifyChecks(
+  traceId: string,
+  ticketId: string,
+  checks: VerifyCheckSpanInput[],
+): Promise<void> {
+  if (checks.length === 0) return;
+  try {
+    await exportVerifyCheckSpans({
+      traceId,
+      checks,
+      ticketId,
+      runId: ticketId,
+      ...(process.env['GCP_PROJECT_ID']?.trim()
+        ? { projectId: process.env['GCP_PROJECT_ID'].trim() }
+        : {}),
+    });
+  } catch {
+    // Telemetry is best-effort: never fail or slow a ticket run.
+  }
+}
+
+/** One `boty.verify_check` span per GitHub CI check in the gate outcome. */
+function ciGateChecks(gate: CheckGateOutcome): VerifyCheckSpanInput[] {
+  if (gate.passed) {
+    return REQUIRED_CI_CHECKS.map(name => ({ name, conclusion: 'success' }));
+  }
+  const failed = new Set([...gate.missingChecks, ...gate.notPassedChecks]);
+  return REQUIRED_CI_CHECKS.map(name => ({
+    name,
+    conclusion: failed.has(name) ? 'failure' : 'success',
+  }));
+}
+
 export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promise<TicketRunResult> {
   const decision = await deps.guard.admit(ticketId, deps.nextCall);
   if (!decision.allowed) {
@@ -196,6 +360,9 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
   }
 
   const repo = deps.repo ?? resolveRunRepo(deps.repoPath);
+  // One trace id per ticket run: persisted on runs/{runId} so factory-ui can
+  // link straight to Cloud Trace Explorer, and shared by every GKE pod.
+  const traceId = deps.traceId?.trim() || generateTraceId();
   if (deps.runStore) {
     const summary: RunSummaryDoc = {
       title: deps.title ?? ticketId,
@@ -203,42 +370,120 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
       status: 'running',
       createdAt: new Date().toISOString(),
       ticketId,
+      traceId,
     };
     await deps.runStore.upsertRun(ticketId, summary);
   }
 
+  const maxRepairAttempts = deps.maxRepairAttempts ?? 2;
+  let currentDag = deps.dag;
+  // Run-wide token totals so the run summary reports the cache hit rate.
+  let totalInputTokens = 0;
+  let totalCachedInputTokens = 0;
+  let gatePrUrl: string | undefined;
+  // Every local verify check span and GitHub CI check span is accumulated
+  // across the whole run and exported ONCE at the end (bounded total time).
+  const pendingChecks: VerifyCheckSpanInput[] = [];
+
   try {
-    const execution = await new DagExecutor({
-      repoPath: deps.repoPath,
-      boardPath: deps.boardPath,
-      roleRuntimes: deps.roleRuntimes,
-      runId: ticketId,
-      ...(deps.eventSink !== undefined ? { eventSink: deps.eventSink } : {}),
-      ...(deps.transcriptStore !== undefined ? { transcriptStore: deps.transcriptStore } : {}),
-      hfSpend: {
-        guard: deps.guard,
-        runId: ticketId,
-        nextCall: {
-          inputTokens: deps.nextCall.inputTokens,
-          outputTokens: deps.nextCall.outputTokens,
-          cachedInputTokens: deps.nextCall.cachedInputTokens,
-        },
-      },
-    }).execute(deps.dag);
+  for (let repairAttempt = 0; ; repairAttempt += 1) {
+    const execution = await executeTicketDag(ticketId, deps, currentDag);
+    for (const event of execution.events) {
+      if (event.type !== 'model_call' || !event.data) continue;
+      const input = event.data['inputTokens'];
+      const cached = event.data['cachedInputTokens'];
+      if (typeof input === 'number') totalInputTokens += input;
+      if (typeof cached === 'number') totalCachedInputTokens += cached;
+    }
+    const cacheHitRate =
+      totalInputTokens === 0 ? 0 : totalCachedInputTokens / totalInputTokens;
 
     if (execution.stoppedReason === 'budget_exceeded') {
-      await finalizeRun(deps.runStore, ticketId, 'failed');
+      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
       return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
     }
 
     if (!execution.success) {
-      await finalizeRun(deps.runStore, ticketId, 'failed');
+      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
       return { started: true, ticketId, success: false, stoppedReason: 'dag_failed' };
     }
 
-    await finalizeRun(deps.runStore, ticketId, 'passed');
-    return { started: true, ticketId, success: true };
+    // Local verification runs the REAL CI commands; any non-zero exit code fails.
+    // It only runs when explicitly enabled (injected verifier or verifyLocalCi),
+    // so a non-zero exit code can never be recorded as passed while unit tests
+    // without a real repo/CI environment are left untouched.
+    const local = deps.verifyLocal
+      ? await deps.verifyLocal()
+      : deps.verifyLocalCi === true
+        ? await runLocalVerification({ repoPath: deps.repoPath })
+        : null;
+    if (local !== null) {
+      pendingChecks.push(...local.results.map(result => ({
+        name: result.command,
+        conclusion: result.exitCode === 0 ? 'passed' : 'failed',
+        detail: `${result.stdout}\n${result.stderr}`,
+      })));
+    }
+    if (local !== null && !local.passed) {
+      if (repairAttempt >= maxRepairAttempts) {
+        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
+        return { started: true, ticketId, success: false, stoppedReason: 'ci_failed' };
+      }
+      const repairDecision = await deps.guard.decide(deps.nextCall);
+      if (!repairDecision.allowed) {
+        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
+        return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
+      }
+      currentDag = applyRepairFeedback(deps.dag, {
+        attempt: repairAttempt + 1,
+        source: 'local_verification',
+        failedChecks: local.failures.map(failure => failure.command),
+        errorOutput: localFailureSummary(local),
+      });
+      continue;
+    }
+
+    // GitHub CI check gate on the PR's exact head SHA (when wired in).
+    if (deps.verifyCi) {
+      const gate = await deps.verifyCi(ticketId, prUrl => {
+        gatePrUrl = prUrl;
+        deps.onPrUrl?.(prUrl);
+      });
+      pendingChecks.push(...ciGateChecks(gate));
+      if (!gate.passed) {
+        if (gate.stoppedReason === 'ci_timeout') {
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
+          return { started: true, ticketId, success: false, stoppedReason: 'ci_timeout' };
+        }
+        if (repairAttempt >= maxRepairAttempts) {
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
+          return { started: true, ticketId, success: false, stoppedReason: 'ci_failed' };
+        }
+        const repairDecision = await deps.guard.decide(deps.nextCall);
+        if (!repairDecision.allowed) {
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
+          return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
+        }
+        currentDag = applyRepairFeedback(deps.dag, {
+          attempt: repairAttempt + 1,
+          source: 'github_ci',
+          failedChecks: [...gate.missingChecks, ...gate.notPassedChecks],
+          errorOutput: JSON.stringify(gate.codeReview.findings).slice(0, 4000),
+        });
+        continue;
+      }
+    }
+
+    // Both gates are green here: local verification (when configured) AND
+    // verifyCi (when wired). This is the ONLY place `passed` is ever written,
+    // so runStore sees 'running' -> 'failed' on any CI failure/timeout/budget
+    // stop and NEVER 'passed' before GitHub CI is green.
+    await finalizeRun(deps.runStore, ticketId, 'passed', cacheHitRate);
+    return { started: true, ticketId, success: true, ...(gatePrUrl !== undefined ? { prUrl: gatePrUrl } : {}) };
+  }
   } finally {
+    // ONE export at the end of the run, on both pass and fail paths.
+    await exportVerifyChecks(traceId, ticketId, pendingChecks);
     await deps.guard.releaseCall(`admit:${ticketId}`);
   }
 }
@@ -262,11 +507,13 @@ async function finalizeRun(
   runStore: RunStore | undefined,
   ticketId: string,
   status: 'passed' | 'failed',
+  cacheHitRate?: number,
 ): Promise<void> {
   if (!runStore) return;
   await runStore.upsertRun(ticketId, {
     status,
     finishedAt: new Date().toISOString(),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
   });
 }
 
@@ -345,7 +592,12 @@ export function buildTicketDagFromTicket(ticket: TicketDagSource): DagSpec {
     '',
     'Instructions:',
     '- Inspect the git diff on the current branch in /workspace.',
-    '- Run the relevant unit tests and typecheck to confirm everything passes.',
+    '- Run the REAL CI commands and judge strictly by their exit codes:',
+    '  TypeScript: `npm run typecheck`, `npm run lint`, `npm test`.',
+    '  Python training & boty-bench: `mypy`, `ruff check`, `ruff format --check`, `pytest`.',
+    '  Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all`.',
+    '  No-Vercel/Neon import checks per .github/workflows/ci.yml and .github/workflows/check-no-vercel.yml.',
+    '- A non-zero exit code ALWAYS means failed: a mypy failure or any other failing command can NEVER be reported as passed.',
     '- Verify the implementation meets the ticket acceptance criteria. Fix any minor test or type issues if needed and commit.',
   ].join('\n');
 
@@ -410,6 +662,8 @@ export interface EnsureGitHubPrResult {
   skippedReason?: 'branch_not_found' | 'no_commits_ahead';
   prUrl?: string;
   prNumber?: number;
+  /** Exact head SHA of the PR (present when a PR was created or reused). */
+  headSha?: string;
 }
 
 function encodeGitHubRef(ref: string): string {
@@ -455,7 +709,11 @@ export async function ensureGitHubPullRequest(
     `&base=${encodeURIComponent(baseBranch)}`;
   const listResp = await fetchFn(listUrl, { method: 'GET', headers });
   if (listResp.ok) {
-    const existing = (await listResp.json()) as Array<{ html_url?: string; number?: number }>;
+    const existing = (await listResp.json()) as Array<{
+      html_url?: string;
+      number?: number;
+      head?: { sha?: string };
+    }>;
     const first = existing[0];
     if (first?.html_url) {
       return {
@@ -463,6 +721,7 @@ export async function ensureGitHubPullRequest(
         reused: true,
         prUrl: first.html_url,
         ...(first.number !== undefined ? { prNumber: first.number } : {}),
+        ...(first.head?.sha !== undefined ? { headSha: first.head.sha } : {}),
       };
     }
   }
@@ -482,12 +741,17 @@ export async function ensureGitHubPullRequest(
     const errText = await createResp.text();
     throw new Error(`GitHub create PR failed (${createResp.status}): ${errText}`);
   }
-  const createdPr = (await createResp.json()) as { html_url?: string; number?: number };
+  const createdPr = (await createResp.json()) as {
+    html_url?: string;
+    number?: number;
+    head?: { sha?: string };
+  };
   return {
     created: true,
     reused: false,
     ...(createdPr.html_url !== undefined ? { prUrl: createdPr.html_url } : {}),
     ...(createdPr.number !== undefined ? { prNumber: createdPr.number } : {}),
+    ...(createdPr.head?.sha !== undefined ? { headSha: createdPr.head.sha } : {}),
   };
 }
 

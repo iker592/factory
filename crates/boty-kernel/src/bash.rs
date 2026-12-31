@@ -28,6 +28,8 @@ pub struct BashResult {
     pub output_path: Option<PathBuf>,
     pub duration_ms: u64,
     pub formatted_output: String,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 pub fn clamp_timeout_s(timeout_s: Option<u64>, default_timeout_s: u64) -> u64 {
@@ -215,6 +217,8 @@ where
         output_path,
         duration_ms,
         formatted_output,
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
     })
 }
 

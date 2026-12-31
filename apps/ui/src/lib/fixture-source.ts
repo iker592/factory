@@ -39,17 +39,25 @@ export function createFixtureDataSource(now: () => number): FactoryDataSource {
         const queued = events.find(event => event.kind === 'run.queued');
         const finished = events.findLast(event => event.kind === 'run.finished');
         return queued ? [{
-          id: run.id, title: queued.title, repo: queued.repo, status: finished?.status ?? 'running',
+          id: run.id,
+          title: queued.title,
+          repo: queued.repo,
+          status: finished?.status ?? 'running',
+          ...(run.traceId !== undefined ? { traceId: run.traceId } : {}),
         }] : [];
       });
       return Promise.resolve(summaries);
     },
-    getRun(runId): Promise<{ events: BoardEvent[]; dag: DagSpec | null } | null> {
+    getRun(runId): Promise<{ events: BoardEvent[]; dag: DagSpec | null; traceId?: string } | null> {
       const run = runs.find(run => run.id === runId);
       if (!run) return Promise.resolve(null);
       const events = visible(run, run.events, 0);
       const dag = events.findLast(event => event.kind === 'dag.submitted')?.dag ?? null;
-      return Promise.resolve({ events, dag });
+      return Promise.resolve({
+        events,
+        dag,
+        ...(run.traceId !== undefined ? { traceId: run.traceId } : {}),
+      });
     },
     getNodeStream(runId, nodeId, afterSeq = 0): Promise<StreamChunk[]> {
       const run = runs.find(run => run.id === runId);

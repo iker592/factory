@@ -26,29 +26,29 @@ describe('Configuration', () => {
     it('should have correct builder config with HF router', () => {
       const config = DEFAULT_ROLE_CONFIG.builder;
       
-      expect(config.model).toBe('Qwen/Qwen4-35B-A3B');
+      expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
       expect(config.apiKeyEnvVar).toBe('HF_API_KEY');
-      expect(config.providerSuffix).toBe(':primeintellect');
+      expect(config.providerSuffix).toBe(':together');
     });
 
     it('should have correct verifier config', () => {
       const config = DEFAULT_ROLE_CONFIG.verifier;
       
-      expect(config.model).toBe('Qwen/Qwen4-35B-A3B');
+      expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
-      expect(config.providerSuffix).toBe(':primeintellect');
+      expect(config.providerSuffix).toBe(':together');
     });
 
     it('should have correct reviewer config', () => {
       const config = DEFAULT_ROLE_CONFIG.reviewer;
       
-      expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1017');
+      expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
-      expect(config.providerSuffix).toBe(':cohere');
+      expect(config.providerSuffix).toBe(':together');
     });
 
     it('should have correct fallback coordinator config', () => {
@@ -69,7 +69,7 @@ describe('Configuration', () => {
     });
 
     it('should return correct model for role', () => {
-      expect(getModelConfig('builder').model).toBe('Qwen/Qwen4-35B-A3B');
+      expect(getModelConfig('builder').model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
       expect(getModelConfig('coordinator').model).toBe('claude-opus-5-5');
     });
   });
@@ -126,9 +126,9 @@ describe('Configuration', () => {
         priced.push([role, provider, HF_PRICES.models[config.model]?.provider ?? '']);
       }
       expect(priced).toEqual([
-        ['builder', 'primeintellect', 'primeintellect'],
-        ['verifier', 'primeintellect', 'primeintellect'],
-        ['reviewer', 'cohere', 'cohere'],
+        ['builder', 'together', 'together'],
+        ['verifier', 'together', 'together'],
+        ['reviewer', 'together', 'together'],
         ['fallback_coordinator', 'cohere', 'cohere'],
       ]);
     });

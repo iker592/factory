@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ApiMode, RunConfig};
+use crate::config::{ApiMode, Mode, RunConfig};
 use crate::pricing::TokenUsage;
 use crate::transcript::{Message, ToolCall, ToolCallFunction};
 
@@ -22,6 +22,8 @@ pub enum LlmError {
     Parse(String),
     #[error("request cancelled")]
     Cancelled,
+    #[error("config error: {0}")]
+    Config(#[from] crate::config::ConfigError),
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,7 @@ pub struct LlmResponse {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
+    pub finish_reason: Option<String>,
 }
 
 pub struct LlmClient {
@@ -86,20 +89,19 @@ impl LlmClient {
     {
         let base = config.base_url.trim_end_matches('/');
         let url = format!("{base}/chat/completions");
+        let mode = config.resolved_mode()?;
 
         let mut payload = json!({
             "model": config.model,
             "messages": messages,
-            "tools": [bash_tool_chat_schema()],
+            "tools": tool_schemas_chat(mode),
             "stream": true,
             "stream_options": { "include_usage": true }
         });
         if let Some(temp) = config.temperature {
             payload["temperature"] = json!(temp);
         }
-        if let Some(max_tokens) = config.max_tokens {
-            payload["max_tokens"] = json!(max_tokens);
-        }
+        payload["max_tokens"] = json!(config.resolved_max_tokens());
 
         let mut req = self.http.post(&url).json(&payload);
         if let Some(key) = config.resolved_api_key() {
@@ -138,6 +140,7 @@ impl LlmClient {
         let mut content = String::new();
         let mut tool_acc: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         let mut usage = TokenUsage::default();
+        let mut finish_reason: Option<String> = None;
         let mut line_buf = String::new();
         let mut stream = response.bytes_stream();
 
@@ -168,6 +171,7 @@ impl LlmClient {
                         &mut content,
                         &mut tool_acc,
                         &mut usage,
+                        &mut finish_reason,
                         &mut on_delta,
                     );
                 }
@@ -183,6 +187,7 @@ impl LlmClient {
                         &mut content,
                         &mut tool_acc,
                         &mut usage,
+                        &mut finish_reason,
                         &mut on_delta,
                     );
                 }
@@ -203,6 +208,7 @@ impl LlmClient {
             },
             tool_calls,
             usage,
+            finish_reason,
         })
     }
 
@@ -218,20 +224,19 @@ impl LlmClient {
     {
         let base = config.base_url.trim_end_matches('/');
         let url = format!("{base}/responses");
+        let mode = config.resolved_mode()?;
 
         let input_items = messages_to_responses_input(messages);
         let mut payload = json!({
             "model": config.model,
             "input": input_items,
-            "tools": [bash_tool_responses_schema()],
+            "tools": tool_schemas_responses(mode),
             "stream": true
         });
         if let Some(temp) = config.temperature {
             payload["temperature"] = json!(temp);
         }
-        if let Some(max_tokens) = config.max_tokens {
-            payload["max_output_tokens"] = json!(max_tokens);
-        }
+        payload["max_output_tokens"] = json!(config.resolved_max_tokens());
 
         let mut req = self.http.post(&url).json(&payload);
         if let Some(key) = config.resolved_api_key() {
@@ -270,6 +275,7 @@ impl LlmClient {
         let mut content = String::new();
         let mut tool_acc: BTreeMap<String, PartialToolCall> = BTreeMap::new();
         let mut usage = TokenUsage::default();
+        let mut finish_reason: Option<String> = None;
         let mut line_buf = String::new();
         let mut stream = response.bytes_stream();
 
@@ -300,6 +306,7 @@ impl LlmClient {
                         &mut content,
                         &mut tool_acc,
                         &mut usage,
+                        &mut finish_reason,
                         &mut on_delta,
                     );
                 }
@@ -320,6 +327,7 @@ impl LlmClient {
             },
             tool_calls,
             usage,
+            finish_reason,
         })
     }
 }
@@ -353,6 +361,7 @@ fn process_chat_chunk<F: FnMut(&str)>(
     content: &mut String,
     tool_acc: &mut BTreeMap<usize, PartialToolCall>,
     usage: &mut TokenUsage,
+    finish_reason: &mut Option<String>,
     on_delta: &mut F,
 ) {
     if let Some(u) = val.get("usage").and_then(|v| v.as_object()) {
@@ -361,6 +370,11 @@ fn process_chat_chunk<F: FnMut(&str)>(
 
     if let Some(choices) = val.get("choices").and_then(|v| v.as_array()) {
         if let Some(first) = choices.first() {
+            if let Some(reason) = first.get("finish_reason").and_then(|v| v.as_str()) {
+                if !reason.is_empty() {
+                    *finish_reason = Some(reason.to_string());
+                }
+            }
             if let Some(delta) = first.get("delta") {
                 if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
                     if !text.is_empty() {
@@ -400,10 +414,15 @@ fn parse_non_streaming_chat<F: FnMut(&str)>(
         .map(parse_usage_object)
         .unwrap_or_default();
 
-    let message = val
+    let first_choice = val
         .get("choices")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let finish_reason = first_choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let message = first_choice
         .and_then(|c| c.get("message"))
         .ok_or_else(|| LlmError::Parse("missing choices[0].message".to_string()))?;
 
@@ -448,6 +467,7 @@ fn parse_non_streaming_chat<F: FnMut(&str)>(
         content,
         tool_calls,
         usage,
+        finish_reason,
     })
 }
 
@@ -456,6 +476,7 @@ fn process_responses_event<F: FnMut(&str)>(
     content: &mut String,
     tool_acc: &mut BTreeMap<String, PartialToolCall>,
     usage: &mut TokenUsage,
+    finish_reason: &mut Option<String>,
     on_delta: &mut F,
 ) {
     let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -527,6 +548,15 @@ fn process_responses_event<F: FnMut(&str)>(
             }
         }
         "response.completed" => {
+            if let Some(status) = val
+                .get("response")
+                .and_then(|r| r.get("status"))
+                .and_then(|v| v.as_str())
+            {
+                *finish_reason = Some(status.to_string());
+            } else {
+                *finish_reason = Some("completed".to_string());
+            }
             if let Some(u) = val
                 .get("response")
                 .and_then(|r| r.get("usage"))
@@ -549,6 +579,12 @@ fn parse_non_streaming_responses<F: FnMut(&str)>(
         .and_then(|v| v.as_object())
         .map(parse_usage_object)
         .unwrap_or_default();
+
+    let finish_reason = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| Some("completed".to_string()));
 
     let mut content = String::new();
     let mut tool_calls = Vec::new();
@@ -602,6 +638,7 @@ fn parse_non_streaming_responses<F: FnMut(&str)>(
         },
         tool_calls,
         usage,
+        finish_reason,
     })
 }
 
@@ -627,10 +664,18 @@ fn parse_usage_object(u: &serde_json::Map<String, Value>) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
+    let hf_cost_usd = u
+        .get("cost")
+        .or_else(|| u.get("total_cost"))
+        .or_else(|| u.get("cost_usd"))
+        .and_then(|v| v.as_f64())
+        .filter(|c| c.is_finite() && *c >= 0.0);
+
     TokenUsage {
         input_tokens,
         cached_tokens,
         output_tokens,
+        hf_cost_usd,
     }
 }
 
@@ -675,6 +720,85 @@ fn messages_to_responses_input(messages: &[Message]) -> Vec<Value> {
         }
     }
     items
+}
+
+/// Tool list for the chat-completions API, chosen by the run mode.
+pub fn tool_schemas_chat(mode: Mode) -> Vec<Value> {
+    let mut tools = vec![bash_tool_chat_schema()];
+    if mode == Mode::Standard {
+        tools.push(edit_tool_chat_schema());
+    }
+    tools
+}
+
+/// Tool list for the responses API, chosen by the run mode.
+pub fn tool_schemas_responses(mode: Mode) -> Vec<Value> {
+    let mut tools = vec![bash_tool_responses_schema()];
+    if mode == Mode::Standard {
+        tools.push(edit_tool_responses_schema());
+    }
+    tools
+}
+
+/// Names of the tools exposed in `mode`.
+pub fn tool_names(mode: Mode) -> Vec<&'static str> {
+    match mode {
+        Mode::Freehand => vec!["bash"],
+        Mode::Standard => vec!["bash", "edit"],
+    }
+}
+
+fn edit_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "File path relative to the workspace root."
+            },
+            "old_string": {
+                "type": "string",
+                "description": "Exact text to replace; must occur exactly once in the file."
+            },
+            "new_string": {
+                "type": "string",
+                "description": "Replacement text (may be empty to delete)."
+            },
+            "create": {
+                "type": "boolean",
+                "description": "Create the file instead of editing it (fails if it exists)."
+            },
+            "content": {
+                "type": "string",
+                "description": "Initial content when create is true."
+            },
+            "diff": {
+                "type": "string",
+                "description": "Optional unified diff to apply instead of old_string/new_string."
+            }
+        },
+        "required": ["path"]
+    })
+}
+
+fn edit_tool_chat_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "Cheap targeted edit: replace one exact old_string with new_string, create a file, or apply a unified diff. Prefer this over bash heredocs for edits.",
+            "parameters": edit_tool_parameters()
+        }
+    })
+}
+
+fn edit_tool_responses_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "edit",
+        "description": "Cheap targeted edit: replace one exact old_string with new_string, create a file, or apply a unified diff. Prefer this over bash heredocs for edits.",
+        "parameters": edit_tool_parameters()
+    })
 }
 
 fn bash_tool_chat_schema() -> Value {

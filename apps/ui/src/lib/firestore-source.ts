@@ -57,25 +57,46 @@ export class FirestoreDataSource implements FactoryDataSource {
       .get();
     
     return snapshot.docs.map(doc => {
-      const data = doc.data() as { title?: string; repo?: string; status?: RunSummary['status'] };
+      const data = doc.data() as {
+        title?: string;
+        repo?: string;
+        status?: RunSummary['status'];
+        traceId?: string;
+      };
       return {
         id: doc.id,
         title: data.title ?? 'Untitled',
         repo: data.repo ?? 'unknown',
         status: data.status ?? 'running',
+        ...(typeof data.traceId === 'string' && data.traceId.length > 0
+          ? { traceId: data.traceId }
+          : {}),
       };
     });
   }
 
-  async getRun(runId: string): Promise<{ events: BoardEvent[]; dag: DagSpec | null } | null> {
+  async getRun(runId: string): Promise<{ events: BoardEvent[]; dag: DagSpec | null; traceId?: string } | null> {
     const events = await this.getBoardEvents(runId);
     if (events.length === 0) return null;
     
     // Extract DAG from dag.submitted event
     const dagEvent = events.find(e => e.kind === 'dag.submitted');
     const dag = dagEvent && 'dag' in dagEvent ? dagEvent.dag : null;
+    const traceId = await this.getRunTraceId(runId);
     
-    return { events, dag: dag !== null ? dag : null };
+    return { events, dag: dag !== null ? dag : null, ...(traceId !== undefined ? { traceId } : {}) };
+  }
+
+  /** Read the trace id persisted on runs/{runId} (best-effort, never throws). */
+  private async getRunTraceId(runId: string): Promise<string | undefined> {
+    try {
+      const snapshot = await this.db.collection('runs').doc(runId).get();
+      if (!snapshot.exists) return undefined;
+      const data = snapshot.data() as { traceId?: unknown } | null;
+      return typeof data?.traceId === 'string' && data.traceId.length > 0 ? data.traceId : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async getNodeStream(runId: string, nodeId: string, afterSeq = 0): Promise<StreamChunk[]> {

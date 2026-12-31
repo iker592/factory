@@ -62,6 +62,8 @@ export interface DoneEvent {
   turns: number;
   total_cost_usd: number;
   result_path: string | null;
+  /** 32-char lowercase hex Cloud Trace id for this kernel run, when tracing is on. */
+  trace_id?: string | null;
 }
 
 export interface ErrorEvent {
@@ -281,10 +283,24 @@ export function parseKernelEvent(rawJson: string): KernelEvent | null {
       const turns = asNumber(parsed.turns);
       const total_cost_usd = asNumber(parsed.total_cost_usd);
       const result_path = asNullableString(parsed.result_path);
-      if (stop_reason === null || turns === null || total_cost_usd === null || result_path === undefined) {
+      const trace_id = asNullableString(parsed.trace_id);
+      if (
+        stop_reason === null ||
+        turns === null ||
+        total_cost_usd === null ||
+        result_path === undefined ||
+        trace_id === undefined
+      ) {
         return null;
       }
-      return { type, stop_reason, turns, total_cost_usd, result_path };
+      return {
+        type,
+        stop_reason,
+        turns,
+        total_cost_usd,
+        result_path,
+        ...(trace_id !== null ? { trace_id } : {}),
+      };
     }
     case 'error': {
       const message = asString(parsed.message);

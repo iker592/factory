@@ -3,12 +3,16 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use uuid::Uuid;
 
 use boty_kernel::config::RunConfig;
 use boty_kernel::kernel::Kernel;
 use boty_kernel::server::{self, DEFAULT_TICKET_TTL_SECS};
+use boty_kernel::telemetry::Telemetry;
 
 #[derive(Debug, Parser)]
 #[command(name = "boty-kernel", version, about = "Minimalist ReAct agent kernel")]
@@ -60,11 +64,19 @@ fn load_config(raw: &str) -> Result<RunConfig, Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    let telemetry = Telemetry::from_env().await;
+    telemetry.install_global();
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        .with_filter(filter);
+    let otel_layer = tracing_opentelemetry::layer()
+        .with_tracer(telemetry.tracer().clone())
+        .with_filter(EnvFilter::new("boty_kernel=info"));
+    tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(otel_layer)
         .init();
 
     let cli = Cli::parse();
@@ -91,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cancel_sig.cancel();
             });
 
-            let kernel = Kernel::new();
+            let kernel = Kernel::new().with_telemetry(telemetry.clone());
             let output = kernel
                 .run_task(
                     session_id,
@@ -124,6 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bind_addr = server::resolve_bind_addr(bind, std::env::var("PORT").ok().as_deref())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             server::serve(bind_addr, sessions_dir, ticket_ttl_secs).await?;
+            telemetry.shutdown().await;
         }
     }
 

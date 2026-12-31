@@ -9,11 +9,14 @@ pub struct ModelPrice {
     pub cached_input_per_million: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
+    /// Cost reported by the HF router in `usage.cost`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_cost_usd: Option<f64>,
 }
 
 pub const QWEN4_35B_PRICE: ModelPrice = ModelPrice {
@@ -26,6 +29,13 @@ pub const DEEPSEEK_V41_FLASH_PRICE: ModelPrice = ModelPrice {
     input_per_million: 0.045,
     output_per_million: 0.27,
     cached_input_per_million: 0.0025,
+};
+
+/// DeepSeek-V4.1-Flash-1214 pinned to the `together` route (builder default).
+pub const DEEPSEEK_V41_FLASH_1214_PRICE: ModelPrice = ModelPrice {
+    input_per_million: 0.075,
+    output_per_million: 0.30,
+    cached_input_per_million: 0.0015,
 };
 
 /// Look up pinned pricing for a model id.
@@ -51,6 +61,7 @@ fn match_base_model(model: &str) -> Option<ModelPrice> {
     match model {
         "Qwen/Qwen4-35B-A3B" => Some(QWEN4_35B_PRICE),
         "deepseek-ai/DeepSeek-V4.1-Flash-1017" => Some(DEEPSEEK_V41_FLASH_PRICE),
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214" => Some(DEEPSEEK_V41_FLASH_1214_PRICE),
         _ => None,
     }
 }
@@ -81,6 +92,7 @@ mod tests {
             input_tokens: 1_000_000,
             cached_tokens: 200_000,
             output_tokens: 500_000,
+            hf_cost_usd: None,
         };
         let qwen_base = calculate_cost_usd("Qwen/Qwen4-35B-A3B", usage, None);
         let qwen_suffixed = calculate_cost_usd("Qwen/Qwen4-35B-A3B:primeintellect", usage, None);
@@ -91,5 +103,12 @@ mod tests {
         let ds = calculate_cost_usd("deepseek-ai/DeepSeek-V4.1-Flash-1017:cohere", usage, None);
         let expected_ds = 0.8 * 0.045 + 0.2 * 0.0025 + 0.5 * 0.27;
         assert!((ds - expected_ds).abs() < 1e-12);
+
+        let ds_1214_base = calculate_cost_usd("deepseek-ai/DeepSeek-V4.1-Flash-1214", usage, None);
+        let ds_1214_together =
+            calculate_cost_usd("deepseek-ai/DeepSeek-V4.1-Flash-1214:together", usage, None);
+        let expected_ds_1214 = 0.8 * 0.075 + 0.2 * 0.0015 + 0.5 * 0.30;
+        assert!((ds_1214_base - expected_ds_1214).abs() < 1e-12);
+        assert!((ds_1214_together - expected_ds_1214).abs() < 1e-12);
     }
 }
