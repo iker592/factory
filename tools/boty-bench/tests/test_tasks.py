@@ -14,7 +14,7 @@ from pathlib import Path
 try:  # pragma: no cover - exercised implicitly by whichever branch applies
     import pytest
 except ModuleNotFoundError:  # pragma: no cover - offline environments lack pytest
-    from _pytest_shim import mark, raises  # type: ignore[assignment]
+    from _pytest_shim import mark, raises
 
     class _PytestShim:
         raises = staticmethod(raises)

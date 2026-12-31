@@ -8,6 +8,7 @@ installed it is always preferred (see ``test_tasks.py``).
 from __future__ import annotations
 
 import re
+from types import TracebackType
 from typing import Any
 
 
@@ -20,16 +21,19 @@ class RaisesContext:
     def __enter__(self) -> RaisesContext:
         return self
 
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
-        if exc_type is None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
+        if exc_type is None or exc is None:
             raise AssertionError(f"DID NOT RAISE {self._expected!r}")
-        if not issubclass(exc_type, self._expected):  # type: ignore[arg-type]
+        if not issubclass(exc_type, self._expected):
             return False
         if self._match is not None and not re.search(self._match, str(exc)):
-            raise AssertionError(
-                f"Pattern {self._match!r} does not match {str(exc)!r}"
-            ) from exc
-        self.value = exc  # type: ignore[assignment]
+            raise AssertionError(f"Pattern {self._match!r} does not match {str(exc)!r}") from exc
+        self.value = exc
         return True
 
 
@@ -47,7 +51,7 @@ class _MarkDecorator:
             def wrapper(*args: Any, **kwargs: Any) -> Any:
                 for values in argvalues:
                     vals = values if isinstance(values, tuple) else (values,)
-                    kwargs.update(dict(zip(names, vals)))
+                    kwargs.update(dict(zip(names, vals, strict=False)))
                     func(*args, **kwargs)
 
             return wrapper
