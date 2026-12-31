@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
@@ -118,6 +122,51 @@ describe('no-weakening check', () => {
     const parsed = parseAddedLines(diff);
     expect(parsed).toEqual([{ file: 'tests/a.test.ts', text: 'const kept = 1;', isNewFile: false }]);
     expect(scanAddedLines(parsed, () => null)).toEqual([]);
+  });
+
+  it('still diffs against origin/main in a shallow clone with no merge base', () => {
+    const root = mkdtempSync(join(tmpdir(), 'no-weakening-shallow-'));
+    const origin = join(root, 'origin.git');
+    const work = join(root, 'work');
+    const clone = join(root, 'clone');
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+    };
+    const run = (args: string[], cwd: string): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      run(['init', '--bare', '-b', 'main', origin], root);
+      run(['init', '-b', 'main', work], root);
+      run(['remote', 'add', 'origin', origin], work);
+      writeFileSync(join(work, 'base.txt'), 'one\n');
+      run(['add', '.'], work);
+      run(['commit', '-m', 'base'], work);
+      run(['push', 'origin', 'main'], work);
+      run(['checkout', '-b', 'feature'], work);
+      writeFileSync(join(work, 'feature.test.ts'), `${sample('it', '.skip', "('x', () => {});")}\n`);
+      run(['add', '.'], work);
+      run(['commit', '-m', 'feature'], work);
+      run(['push', 'origin', 'feature'], work);
+      // Shallow CI checkout: HEAD and origin/main exist but share no history.
+      run(['clone', '--depth=1', '--branch', 'feature', `file://${origin}`, clone], root);
+      run(['fetch', '--depth=1', 'origin', 'main:refs/remotes/origin/main'], clone);
+      expect(() => run(['merge-base', 'origin/main', 'HEAD'], clone)).toThrow();
+
+      ensureBaseRef('origin/main', clone);
+      expect(run(['merge-base', 'origin/main', 'HEAD'], clone).trim()).not.toBe('');
+
+      const violations = scanDiff({ range: 'origin/main...HEAD', baseRef: 'origin/main', cwd: clone });
+      expect(violations.map((v) => v.rule)).toContain('focus-or-skip');
+      expect(violations.every((v) => v.file === 'feature.test.ts')).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('reports no weakening in this branch diff against origin/main', () => {

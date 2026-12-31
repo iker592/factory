@@ -21,24 +21,61 @@ function git(args: string[], cwd: string): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 }
 
+/** True when `baseRef` and `HEAD` share history (a three-dot diff is possible). */
+function hasMergeBase(baseRef: string, cwd: string): boolean {
+  try {
+    git(['merge-base', baseRef, 'HEAD'], cwd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Depths tried, in order, when a shallow checkout has no merge base yet. */
+const DEEPEN_STEPS = [50, 200, 1000, 5000];
+
 /**
- * Make sure `baseRef` exists locally. CI checkouts are often shallow and lack
- * `origin/main`, so fetch it with git only (never the GitHub API).
+ * Make sure `baseRef` exists locally *and* shares history with `HEAD`. CI
+ * checkouts are often shallow: `origin/main` can exist while having no merge
+ * base with `HEAD`, which makes `git diff origin/main...HEAD` fail. Fetch with
+ * git only (never the GitHub API), deepening just until a merge base appears.
  */
 export function ensureBaseRef(baseRef: string, cwd: string): void {
-  try {
-    git(['rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`], cwd);
-    return;
-  } catch {
-    // fall through to fetch
-  }
   const slash = baseRef.indexOf('/');
   const remote = slash === -1 ? 'origin' : baseRef.slice(0, slash);
   const branch = slash === -1 ? baseRef : baseRef.slice(slash + 1);
+  const refspec = `${branch}:refs/remotes/${baseRef}`;
+  let exists = true;
   try {
-    git(['fetch', '--no-tags', remote, `${branch}:refs/remotes/${baseRef}`], cwd);
+    git(['rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`], cwd);
   } catch {
-    git(['fetch', '--no-tags', '--deepen=200', remote], cwd);
+    exists = false;
+  }
+  if (!exists) {
+    try {
+      git(['fetch', '--no-tags', remote, refspec], cwd);
+    } catch {
+      git(['fetch', '--no-tags', '--deepen=200', remote], cwd);
+    }
+  }
+  if (hasMergeBase(baseRef, cwd)) return;
+  for (const depth of DEEPEN_STEPS) {
+    try {
+      git(['fetch', '--no-tags', `--depth=${depth}`, remote, refspec], cwd);
+    } catch {
+      break;
+    }
+    if (hasMergeBase(baseRef, cwd)) return;
+  }
+  try {
+    git(['fetch', '--no-tags', '--unshallow', remote], cwd);
+  } catch {
+    // already complete, or the remote refuses; the full fetch below still runs
+  }
+  try {
+    git(['fetch', '--no-tags', remote, refspec], cwd);
+  } catch {
+    // nothing more we can do with git alone
   }
 }
 
