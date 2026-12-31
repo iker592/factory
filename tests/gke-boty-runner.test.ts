@@ -202,6 +202,72 @@ describe('GKE boty job manifest & log parsing', () => {
     );
   });
 
+  it('carries mode in BOTY_CONFIG: standard by default, freehand when BOTY_MODE=freehand', () => {
+    const cfg = resolveGkeBotyConfig({ hfSecretName: 'boty-secrets' });
+    const req = {
+      ticketId: 'T-4',
+      role: 'builder',
+      task: 'Fix the bug',
+      maxCostUsd: 0.25,
+    };
+    const previous = process.env['BOTY_MODE'];
+    const readMode = (): unknown => {
+      const manifest = buildBotyJobManifest('boty-t4-builder-aabbcc', req, cfg);
+      const env = manifest.spec.template.spec.containers[0]?.env ?? [];
+      const parsed = JSON.parse(env.find(e => e.name === 'BOTY_CONFIG')?.value ?? '{}') as {
+        mode?: unknown;
+      };
+      return parsed.mode;
+    };
+    try {
+      delete process.env['BOTY_MODE'];
+      expect(readMode()).toBe('standard');
+      process.env['BOTY_MODE'] = 'freehand';
+      expect(readMode()).toBe('freehand');
+      process.env['BOTY_MODE'] = 'standard';
+      expect(readMode()).toBe('standard');
+    } finally {
+      if (previous === undefined) delete process.env['BOTY_MODE'];
+      else process.env['BOTY_MODE'] = previous;
+    }
+  });
+
+  it('rejects an invalid BOTY_MODE before any pod is created', async () => {
+    const createCalls: string[] = [];
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST') createCalls.push(url);
+      return Promise.resolve(textResponse('unexpected call', 500));
+    });
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+
+    const previous = process.env['BOTY_MODE'];
+    try {
+      for (const bad of ['', '   ', 'bogus', 'standrad']) {
+        process.env['BOTY_MODE'] = bad;
+        await expect(
+          runner.runJob({
+            ticketId: 'T-5',
+            role: 'builder',
+            task: 'Fix the bug',
+            maxCostUsd: 0.25,
+          }),
+        ).rejects.toThrow(/BOTY_MODE/);
+      }
+    } finally {
+      if (previous === undefined) delete process.env['BOTY_MODE'];
+      else process.env['BOTY_MODE'] = previous;
+    }
+    expect(createCalls).toEqual([]);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   it('parses JSONL KernelEvent stdout into output, usage, and metadata', () => {
     const parsed = parseBotyKernelLogs(sampleKernelLogs());
     expect(parsed.output).toBe('Implemented BOTY-3 cleanly.');

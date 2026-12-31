@@ -30,6 +30,29 @@ export const DEFAULT_LOG_READ_TIMEOUT_MS = 5_000;
 export const DEFAULT_POLL_INTERVAL_MS = 3_000;
 export const BOTY_NON_ROOT_UID = 10001;
 
+/** Tool modes the kernel accepts; anything else must abort before a pod starts. */
+export const BOTY_MODES = ['freehand', 'standard'] as const;
+export type BotyMode = (typeof BOTY_MODES)[number];
+/** Mode used when the job's BOTY_MODE env var is unset. */
+export const DEFAULT_BOTY_MODE: BotyMode = 'standard';
+
+/**
+ * Resolve the pod's tool mode from the job's BOTY_MODE env var.
+ * Unset means `standard`; any other value (including empty or whitespace) is
+ * an error so nothing silently falls back to a different mode.
+ */
+export function resolveBotyMode(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides?: Record<string, string>,
+): BotyMode {
+  const raw = overrides?.['BOTY_MODE'] ?? env['BOTY_MODE'];
+  if (raw === undefined) return DEFAULT_BOTY_MODE;
+  if ((BOTY_MODES as readonly string[]).includes(raw)) return raw as BotyMode;
+  throw new Error(
+    `Invalid BOTY_MODE value ${JSON.stringify(raw)}: expected 'freehand' or 'standard'`,
+  );
+}
+
 export interface GkeBotyRunnerConfig {
   projectId?: string;
   region?: string;
@@ -342,6 +365,9 @@ export function buildBotyJobManifest(
   const activeDeadlineSeconds = Math.max(60, Math.ceil(timeoutMs / 1000));
 
   const runConfig: Record<string, unknown> = {};
+  // Resolve the tool mode FIRST: an invalid BOTY_MODE must abort before any
+  // manifest (and therefore any pod) exists.
+  runConfig['mode'] = resolveBotyMode(process.env, req.env);
   if (req.model !== undefined) runConfig['model'] = req.model;
   if (req.baseUrl !== undefined) runConfig['base_url'] = req.baseUrl;
   if (req.maxTurns !== undefined) runConfig['max_turns'] = req.maxTurns;

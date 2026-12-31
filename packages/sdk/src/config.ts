@@ -69,11 +69,11 @@ export const DEFAULT_ROLE_CONFIG: RoleConfig = {
     providerSuffix: ':together',
   },
   verifier: {
-    model: 'Qwen/Qwen4-35B-A3B',
+    model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
     runtime: 'boty',
     baseUrl: 'https://router.huggingface.co/v1',
     apiKeyEnvVar: 'HF_API_KEY',
-    providerSuffix: ':primeintellect',
+    providerSuffix: ':together',
   },
   reviewer: {
     model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
