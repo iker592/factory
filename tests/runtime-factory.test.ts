@@ -80,6 +80,7 @@ describe('RuntimeFactory', () => {
   describe('error handling', () => {
     it('should throw when API key is missing', () => {
       delete process.env['HF_API_KEY'];
+      delete process.env['HF_TOKEN'];
       
       expect(() => {
         RuntimeFactory.createForRole('builder');
