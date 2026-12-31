@@ -904,6 +904,14 @@ impl TurnSpan {
             .with_kind(SpanKind::Internal)
             .start_with_context(tracer, &child_cx(&self.span))
     }
+
+    /// Start a `boty.edit_call` span as a child of this turn.
+    pub fn edit_call_span(&self, tracer: &opentelemetry_sdk::trace::Tracer) -> SdkSpan {
+        tracer
+            .span_builder("boty.edit_call")
+            .with_kind(SpanKind::Internal)
+            .start_with_context(tracer, &child_cx(&self.span))
+    }
 }
 
 /// Record a `boty.verify_check` span on the global tracer provider.
@@ -966,6 +974,22 @@ pub fn record_model_call_error(
     ));
     span.set_status(Status::error(error.to_string()));
     span.end();
+}
+
+/// Attributes for a `boty.edit_call` span. Values are redacted here and the
+/// span is still funnelled through `redact_span_data` on export.
+pub fn edit_call_attributes(
+    name: &str,
+    path: &str,
+    bytes_changed: usize,
+    outcome: &str,
+) -> Vec<KeyValue> {
+    vec![
+        KeyValue::new("boty.edit.name", redact_secrets(name)),
+        KeyValue::new("boty.edit.path", redact_secrets(path)),
+        KeyValue::new("boty.edit.bytes_changed", bytes_changed as i64),
+        KeyValue::new("boty.edit.outcome", redact_secrets(outcome)),
+    ]
 }
 
 /// Attributes for the `boty.tool_call` span.

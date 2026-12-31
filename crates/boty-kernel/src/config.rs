@@ -9,6 +9,35 @@ pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BASH_TIMEOUT_S: u64 = 120;
 
+/// Tool surface exposed to the model.
+///
+/// `freehand` (the default) is bash only, which is the historical behaviour.
+/// `standard` adds the cheap `edit` tool alongside bash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Freehand,
+    Standard,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Freehand => "freehand",
+            Mode::Standard => "standard",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "freehand" => Some(Mode::Freehand),
+            "standard" => Some(Mode::Standard),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiMode {
@@ -27,6 +56,9 @@ pub struct RunConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_mode: ApiMode,
+    /// Tool surface: `freehand` (bash only, default) or `standard` (bash + edit).
+    #[serde(default)]
+    pub mode: Mode,
     #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default = "default_max_turns")]
@@ -72,6 +104,7 @@ impl Default for RunConfig {
             model: default_model(),
             api_key: None,
             api_mode: ApiMode::default(),
+            mode: Mode::default(),
             context_window: None,
             max_turns: default_max_turns(),
             max_cost_usd: None,
@@ -88,6 +121,15 @@ impl RunConfig {
     /// Effective per-call output token ceiling: explicit `max_tokens` or 32_000.
     pub fn resolved_max_tokens(&self) -> u32 {
         self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)
+    }
+
+    /// Effective tool mode: `BOTY_MODE` overrides the config `mode` when set
+    /// to a recognised value.
+    pub fn resolved_mode(&self) -> Mode {
+        std::env::var("BOTY_MODE")
+            .ok()
+            .and_then(|v| Mode::parse(&v))
+            .unwrap_or(self.mode)
     }
 
     pub fn resolved_api_key(&self) -> Option<String> {

@@ -7,13 +7,14 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::bash::{clamp_timeout_s, run_bash, BashRequest};
-use crate::config::{ApiMode, RunConfig};
+use crate::config::{ApiMode, Mode, RunConfig};
+use crate::edit::{apply_edit, EditRequest};
 use crate::events::KernelEvent;
 use crate::llm::{LlmClient, LlmError};
 use crate::pricing::{calculate_cost_usd, lookup_model_price};
 use crate::telemetry::{
-    env_or, model_call_attributes, record_model_call_error, resolve_head_sha, resolve_trace_id,
-    tool_call_attributes, RunTrace, Telemetry,
+    edit_call_attributes, env_or, model_call_attributes, record_model_call_error, resolve_head_sha,
+    resolve_trace_id, tool_call_attributes, RunTrace, Telemetry,
 };
 use crate::transcript::{Message, SyncOutcome, TranscriptError, TranscriptStore};
 
@@ -70,6 +71,21 @@ struct BashToolArgs {
     command: String,
     #[serde(default)]
     timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EditToolArgs {
+    path: String,
+    #[serde(default)]
+    old_string: Option<String>,
+    #[serde(default)]
+    new_string: Option<String>,
+    #[serde(default)]
+    create: bool,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    diff: Option<String>,
 }
 
 pub struct MeterSnapshot {
@@ -598,13 +614,20 @@ impl Kernel {
             let mut was_cancelled = false;
             let mut tool_messages = Vec::with_capacity(resp.tool_calls.len());
 
+            let mode = config.resolved_mode();
             for tc in &resp.tool_calls {
+                if tc.function.name == "edit" && mode == Mode::Standard {
+                    let msg = run_edit_tool_call(tc, turn, workdir, &turn_span, trace, &on_event);
+                    tool_messages.push(msg);
+                    continue;
+                }
                 if tc.function.name != "bash" {
+                    let available = crate::llm::tool_names(mode).join(", ");
                     tool_messages.push(Message::tool(
                         tc.id.clone(),
                         tc.function.name.clone(),
                         format!(
-                            "[kernel] unknown tool '{}'; only 'bash' is available",
+                            "[kernel] unknown tool '{}'; available tools: {available}",
                             tc.function.name
                         ),
                     ));
@@ -786,6 +809,100 @@ impl Kernel {
             })
             .await
     }
+}
+
+/// Run one `edit` tool call: parse args, apply the edit inside the workdir,
+/// emit a `boty.edit_call` span (redacted on export) and return the tool
+/// message for the transcript.
+fn run_edit_tool_call<E>(
+    tc: &crate::transcript::ToolCall,
+    turn: u32,
+    workdir: &Path,
+    turn_span: &crate::telemetry::TurnSpan,
+    trace: &RunTrace,
+    on_event: &Arc<E>,
+) -> Message
+where
+    E: Fn(KernelEvent) + Send + Sync + 'static,
+{
+    let started = Instant::now();
+    let mut span = turn_span.edit_call_span(trace.telemetry().tracer());
+    let parsed: Result<EditToolArgs, _> = serde_json::from_str(&tc.function.arguments);
+    let args = match parsed {
+        Ok(a) => a,
+        Err(e) => {
+            let outcome = format!("invalid_arguments: {e}");
+            for kv in edit_call_attributes("edit", "", 0, &outcome) {
+                opentelemetry::trace::Span::set_attribute(&mut span, kv);
+            }
+            opentelemetry::trace::Span::end(&mut span);
+            return Message::tool(
+                tc.id.clone(),
+                "edit",
+                format!("[kernel] invalid edit tool arguments: {e}"),
+            );
+        }
+    };
+
+    let name = if args.diff.is_some() {
+        "diff"
+    } else if args.create {
+        "create"
+    } else {
+        "replace"
+    };
+    let request = EditRequest {
+        path: args.path.clone(),
+        old_string: args.old_string,
+        new_string: args.new_string,
+        create: args.create,
+        content: args.content,
+        diff: args.diff,
+    };
+
+    let result = apply_edit(workdir, &request);
+    let (outcome, bytes_changed, body) = match &result {
+        Ok(o) => (
+            "ok".to_string(),
+            o.bytes_changed,
+            format!(
+                "[kernel] edit ok: {} {} ({} bytes changed)",
+                if o.created { "created" } else { "updated" },
+                o.path.display(),
+                o.bytes_changed
+            ),
+        ),
+        Err(e) => (
+            format!("error: {e}"),
+            0usize,
+            format!("[kernel] edit failed: {e}"),
+        ),
+    };
+
+    for kv in edit_call_attributes(name, &args.path, bytes_changed, &outcome) {
+        opentelemetry::trace::Span::set_attribute(&mut span, kv);
+    }
+    opentelemetry::trace::Span::end(&mut span);
+
+    on_event(KernelEvent::ToolStart {
+        turn,
+        call_id: tc.id.clone(),
+        tool: "edit".to_string(),
+        command: format!("{name} {}", args.path),
+        timeout_s: 0,
+    });
+    on_event(KernelEvent::ToolEnd {
+        turn,
+        call_id: tc.id.clone(),
+        exit_code: if result.is_ok() { Some(0) } else { Some(1) },
+        timed_out: false,
+        cancelled: false,
+        truncated: false,
+        output_path: None,
+        duration_ms: started.elapsed().as_millis() as u64,
+    });
+
+    Message::tool(tc.id.clone(), "edit", body)
 }
 
 /// Flatten the conversation into a single string for the `boty.prompt`
