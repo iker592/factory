@@ -37,4 +37,4 @@ it('enforces typed lint rules and allows underscore-prefixed arguments in the UI
   } finally {
     await rm(probe, { force: true });
   }
-}, 60_000);
+});
