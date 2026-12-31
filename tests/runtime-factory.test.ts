@@ -38,7 +38,7 @@ describe('RuntimeFactory', () => {
       
       expect(runtime).toBeInstanceOf(BotyRuntime);
       expect(runtime.getName()).toBe('boty');
-      expect(runtime.getModel()).toBe('Qwen/Qwen4-35B-A3B');
+      expect(runtime.getModel()).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
     });
 
     it('should create Boty runtime for reviewer', () => {

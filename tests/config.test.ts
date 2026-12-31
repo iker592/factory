@@ -36,10 +36,10 @@ describe('Configuration', () => {
     it('should have correct verifier config', () => {
       const config = DEFAULT_ROLE_CONFIG.verifier;
       
-      expect(config.model).toBe('Qwen/Qwen4-35B-A3B');
+      expect(config.model).toBe('deepseek-ai/DeepSeek-V4.1-Flash-1214');
       expect(config.runtime).toBe('boty');
       expect(config.baseUrl).toBe('https://router.huggingface.co/v1');
-      expect(config.providerSuffix).toBe(':primeintellect');
+      expect(config.providerSuffix).toBe(':together');
     });
 
     it('should have correct reviewer config', () => {
@@ -127,7 +127,7 @@ describe('Configuration', () => {
       }
       expect(priced).toEqual([
         ['builder', 'together', 'together'],
-        ['verifier', 'primeintellect', 'primeintellect'],
+        ['verifier', 'together', 'together'],
         ['reviewer', 'together', 'together'],
         ['fallback_coordinator', 'cohere', 'cohere'],
       ]);
