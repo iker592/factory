@@ -81,6 +81,15 @@ export function ensureBaseRef(baseRef: string, cwd: string): void {
 
 /** Parse `git diff --unified=0` output into the set of added lines. */
 export function parseAddedLines(diffText: string): AddedLine[] {
+  return parseDiffLines(diffText, '+');
+}
+
+/** Parse `git diff --unified=0` output into the set of removed lines. */
+export function parseRemovedLines(diffText: string): AddedLine[] {
+  return parseDiffLines(diffText, '-');
+}
+
+function parseDiffLines(diffText: string, marker: '+' | '-'): AddedLine[] {
   const out: AddedLine[] = [];
   let file = '';
   let isNewFile = false;
@@ -99,7 +108,7 @@ export function parseAddedLines(diffText: string): AddedLine[] {
       continue;
     }
     if (raw.startsWith('@@')) continue;
-    if (raw.startsWith('+')) out.push({ file, text: raw.slice(1), isNewFile });
+    if (raw.startsWith(marker)) out.push({ file, text: raw.slice(1), isNewFile });
   }
   return out;
 }
@@ -329,7 +338,11 @@ export function scanDiff(opts: { range: string; baseRef: string; cwd: string }):
     return baseCache.get(file) ?? null;
   };
   const headRef = range.includes('...') ? range.split('...')[1] ?? 'HEAD' : 'HEAD';
-  const lineViolations = scanAddedLines(parseAddedLines(diff), baseContent);
+  const lineViolations = scanAddedLines(
+    parseAddedLines(diff),
+    baseContent,
+    parseRemovedLines(diff),
+  );
   const treeViolations = scanTreeChanges(changedFiles(range, cwd), {
     baseTestCases: countTestCasesInTree(baseRef, cwd),
     headTestCases: countTestCasesInTree(headRef, cwd),
@@ -341,10 +354,17 @@ export function scanDiff(opts: { range: string; baseRef: string; cwd: string }):
 export function scanAddedLines(
   added: AddedLine[],
   baseContent: (file: string) => string | null,
+  removed: AddedLine[] = [],
 ): Violation[] {
   const violations: Violation[] = [];
   const addedTimeouts = new Map<string, { value: number; text: string }>();
   const addedAllows = new Map<string, { count: number; text: string }>();
+  const removedAllows = new Map<string, number>();
+  for (const line of removed) {
+    if (ALLOW_ATTRIBUTE.some((p) => p.test(line.text))) {
+      removedAllows.set(line.file, (removedAllows.get(line.file) ?? 0) + 1);
+    }
+  }
   const reportedFake = new Set<string>();
   for (const line of added) {
     const hit = (patterns: RegExp[]): boolean => patterns.some((p) => p.test(line.text));
@@ -395,12 +415,14 @@ export function scanAddedLines(
   for (const [file, entry] of addedAllows) {
     const base = baseContent(file);
     const baseCount = base === null ? 0 : countAllowAttributesIn(base);
-    if (entry.count > baseCount) {
+    const removedCount = removedAllows.get(file) ?? 0;
+    const headCount = baseCount + entry.count - removedCount;
+    if (headCount > baseCount) {
       violations.push({
         rule: 'allow-attribute',
         file,
         text: entry.text,
-        detail: `adds a new allow attribute (${baseCount} on base, ${entry.count} added)`,
+        detail: `adds a new allow attribute (${baseCount} on base, ${headCount} on head)`,
       });
     }
   }
