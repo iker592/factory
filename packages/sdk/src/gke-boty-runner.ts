@@ -1046,11 +1046,14 @@ export class GkeBotyRunner {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const timeoutPromise = new Promise<never>((_, reject) => {
+        // This timer is deliberately NOT unref'd: while the log read is in
+        // flight it may be the only handle keeping the event loop alive, and
+        // unref'ing it lets the runner exit mid-await. It is always cleared in
+        // the `finally` below (resolve, reject and throw paths alike).
         timer = setTimeout(
           () => reject(new Error(`Timed out reading logs for GKE Job '${jobName}' after ${timeoutMs}ms`)),
           timeoutMs,
         );
-        timer.unref();
       });
       return await Promise.race([read(), timeoutPromise]);
     } catch {
@@ -1063,6 +1066,12 @@ export class GkeBotyRunner {
   /**
    * Sleep for `ms`, returning `false` immediately when `signal` aborts so the
    * poll loop never leaves a timer open after a timeout.
+   *
+   * The timer is deliberately NOT unref'd: while the runner is waiting for a
+   * pod this sleep may be the only handle keeping the event loop alive, and
+   * unref'ing it lets the process exit mid-await (the early-exit regression).
+   * It is always cleared: on abort by `onAbort`, and on completion by the
+   * timeout callback itself (which also removes the abort listener).
    */
   private sleepOrAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted === true) return Promise.resolve(false);
@@ -1070,13 +1079,14 @@ export class GkeBotyRunner {
       let handle: ReturnType<typeof setTimeout> | undefined;
       const onAbort = (): void => {
         if (handle !== undefined) clearTimeout(handle);
+        handle = undefined;
         resolve(false);
       };
       handle = setTimeout(() => {
+        handle = undefined;
         signal?.removeEventListener('abort', onAbort);
         resolve(true);
       }, ms);
-      handle.unref();
       signal?.addEventListener('abort', onAbort, { once: true });
     });
   }

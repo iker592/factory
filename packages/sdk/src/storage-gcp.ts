@@ -19,6 +19,12 @@ export interface RunSummaryDoc {
   traceId?: string;
   /** cached input tokens / total input tokens across the run's model calls. */
   cacheHitRate?: number;
+  /**
+   * Why the run ended `failed` (e.g. the runner threw, the DAG left nodes
+   * unsettled, or a startup sweep found a stale `running` run). A run must
+   * never stay `running` once its runner is gone.
+   */
+  failureReason?: string;
 }
 
 /**
@@ -28,6 +34,14 @@ export interface RunSummaryDoc {
  */
 export interface RunStore {
   upsertRun(runId: string, data: Partial<RunSummaryDoc>): Promise<void>;
+  /**
+   * Enumerate every run still marked `status: 'running'`, so a startup sweep
+   * can fail runs whose runner exited without finalizing them.
+   *
+   * Optional: many test doubles only implement `upsertRun`. When absent the
+   * sweep is a no-op (it never guesses).
+   */
+  listRunningRuns?(): Promise<Array<{ runId: string; doc: Partial<RunSummaryDoc> }>>;
 }
 
 // Type-only imports to avoid requiring these at runtime
@@ -44,7 +58,7 @@ interface FirestoreCollection {
 
 interface FirestoreQuery {
   orderBy(field: string): FirestoreQuery;
-  get(): Promise<{ docs: Array<{ data: () => unknown }> }>;
+  get(): Promise<{ docs: Array<{ id?: string; data: () => unknown }> }>;
 }
 
 interface Firestore {
@@ -87,6 +101,28 @@ export class FirestoreRunStore implements RunStore {
 
   async upsertRun(runId: string, data: Partial<RunSummaryDoc>): Promise<void> {
     await this.db.collection('runs').doc(runId).set(data, { merge: true });
+  }
+
+  /**
+   * Every run still marked `status: 'running'`, keyed by its document id
+   * (`runs/{runId}`). Used by the startup sweep so a run whose runner exited
+   * without finalizing is never left `running` forever.
+   */
+  async listRunningRuns(): Promise<Array<{ runId: string; doc: Partial<RunSummaryDoc> }>> {
+    const snapshot = await this.db
+      .collection('runs')
+      .where('status', '==', 'running')
+      .get();
+    const out: Array<{ runId: string; doc: Partial<RunSummaryDoc> }> = [];
+    for (const doc of snapshot.docs) {
+      const runId = doc.id;
+      if (runId === undefined || runId.length === 0) continue;
+      const data = doc.data();
+      const summary: Partial<RunSummaryDoc> =
+        typeof data === 'object' && data !== null ? data : {};
+      out.push({ runId, doc: summary });
+    }
+    return out;
   }
 }
 

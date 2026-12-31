@@ -6,7 +6,7 @@
  */
 
 import { DagExecutor } from './dag-executor.js';
-import type { DagSpec } from './dag-types.js';
+import type { DagSpec, NodeExecution } from './dag-types.js';
 import { HfSpendGuard, type PricedCall } from './hf-spend.js';
 import { createFirestoreSpendLedger } from './spend-firestore.js';
 import { HF_PRICES } from './hf-prices.js';
@@ -209,6 +209,10 @@ export type TicketRunResult =
         | 'dag_failed'
         | 'ci_timeout'
         | 'ci_failed';
+      /** Why the run failed (also written to runs/{runId}.failureReason). */
+      failureReason?: string;
+      /** DAG nodes that never reached a terminal state (pending/running). */
+      unsettledNodes?: string[];
     }
   | {
       started: false;
@@ -218,6 +222,59 @@ export type TicketRunResult =
       estimateUsd: number;
       capUsd: number;
     };
+
+/**
+ * DAG node ids that never reached a terminal state. A node still `pending` or
+ * `running` when the executor returns means the run did NOT settle: the runner
+ * must exit non-zero and the run must be marked `failed`, never left `running`.
+ */
+export function unsettledNodeIds(executions: Map<string, NodeExecution>): string[] {
+  const unsettled: string[] = [];
+  for (const [nodeId, execution] of executions) {
+    if (execution.status !== 'success' && execution.status !== 'failed' && execution.status !== 'skipped') {
+      unsettled.push(nodeId);
+    }
+  }
+  return unsettled.sort();
+}
+
+/**
+ * The `stoppedReason` values that already fully describe a failure. For these
+ * the `TicketRunResult` shape stays EXACTLY as it always was (no extra keys),
+ * so every existing caller/test keeps working; the human-readable
+ * `failureReason` is still persisted on `runs/{runId}` via `finalizeRun`.
+ */
+const STANDARD_STOPPED_REASONS: ReadonlySet<string> = new Set([
+  'budget_exceeded',
+  'dag_failed',
+  'ci_timeout',
+  'ci_failed',
+]);
+
+/**
+ * Build a failed `TicketRunResult`. `failureReason` / `unsettledNodes` are only
+ * attached when they carry information the standard `stoppedReason` does not
+ * (a non-standard reason, or DAG nodes that never settled).
+ */
+type StandardStoppedReason = 'budget_exceeded' | 'dag_failed' | 'ci_timeout' | 'ci_failed';
+
+function failedResult(
+  ticketId: string,
+  stoppedReason: StandardStoppedReason,
+  failureReason: string,
+  unsettledNodes?: string[],
+): TicketRunResult {
+  const hasUnsettled = unsettledNodes !== undefined && unsettledNodes.length > 0;
+  const attach = hasUnsettled || !STANDARD_STOPPED_REASONS.has(stoppedReason);
+  return {
+    started: true,
+    ticketId,
+    success: false,
+    stoppedReason,
+    ...(attach ? { failureReason } : {}),
+    ...(hasUnsettled ? { unsettledNodes } : {}),
+  };
+}
 
 export async function runGuardedTicket(ticketId: string, deps: TicketRunDeps): Promise<TicketRunResult> {
   const decision = await deps.guard.admit(ticketId, deps.nextCall);
@@ -398,14 +455,26 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     const cacheHitRate =
       totalInputTokens === 0 ? 0 : totalCachedInputTokens / totalInputTokens;
 
+    // A DAG that returns with nodes still pending/running did NOT settle: the
+    // run must be marked failed (never left `running`) and the CLI must exit
+    // non-zero, even if the executor reported success.
+    const unsettled = unsettledNodeIds(execution.nodeExecutions);
+    if (unsettled.length > 0) {
+      const failureReason = `unsettled_dag_nodes: ${unsettled.join(',')}`;
+      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+      return failedResult(ticketId, 'dag_failed', failureReason, unsettled);
+    }
+
     if (execution.stoppedReason === 'budget_exceeded') {
-      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
-      return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
+      const failureReason = 'budget_exceeded';
+      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+      return failedResult(ticketId, 'budget_exceeded', failureReason);
     }
 
     if (!execution.success) {
-      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
-      return { started: true, ticketId, success: false, stoppedReason: 'dag_failed' };
+      const failureReason = 'dag_failed';
+      await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+      return failedResult(ticketId, 'dag_failed', failureReason);
     }
 
     // Local verification runs the REAL CI commands; any non-zero exit code fails.
@@ -426,13 +495,15 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     }
     if (local !== null && !local.passed) {
       if (repairAttempt >= maxRepairAttempts) {
-        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
-        return { started: true, ticketId, success: false, stoppedReason: 'ci_failed' };
+        const failureReason = 'local_verification_failed';
+        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+        return failedResult(ticketId, 'ci_failed', failureReason);
       }
       const repairDecision = await deps.guard.decide(deps.nextCall);
       if (!repairDecision.allowed) {
-        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
-        return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
+        const failureReason = 'budget_exceeded';
+        await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+        return failedResult(ticketId, 'budget_exceeded', failureReason);
       }
       currentDag = applyRepairFeedback(deps.dag, {
         attempt: repairAttempt + 1,
@@ -452,17 +523,20 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
       pendingChecks.push(...ciGateChecks(gate));
       if (!gate.passed) {
         if (gate.stoppedReason === 'ci_timeout') {
-          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
-          return { started: true, ticketId, success: false, stoppedReason: 'ci_timeout' };
+          const failureReason = 'ci_timeout';
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+          return failedResult(ticketId, 'ci_timeout', failureReason);
         }
         if (repairAttempt >= maxRepairAttempts) {
-          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
-          return { started: true, ticketId, success: false, stoppedReason: 'ci_failed' };
+          const failureReason = 'ci_failed';
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+          return failedResult(ticketId, 'ci_failed', failureReason);
         }
         const repairDecision = await deps.guard.decide(deps.nextCall);
         if (!repairDecision.allowed) {
-          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate);
-          return { started: true, ticketId, success: false, stoppedReason: 'budget_exceeded' };
+          const failureReason = 'budget_exceeded';
+          await finalizeRun(deps.runStore, ticketId, 'failed', cacheHitRate, failureReason);
+          return failedResult(ticketId, 'budget_exceeded', failureReason);
         }
         currentDag = applyRepairFeedback(deps.dag, {
           attempt: repairAttempt + 1,
@@ -481,6 +555,14 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     await finalizeRun(deps.runStore, ticketId, 'passed', cacheHitRate);
     return { started: true, ticketId, success: true, ...(gatePrUrl !== undefined ? { prUrl: gatePrUrl } : {}) };
   }
+  } catch (err) {
+    // The runner threw: the run must NEVER stay `running` once its runner is
+    // gone, so mark it failed with the reason before rethrowing.
+    const failureReason = `runner_error: ${err instanceof Error ? err.message : String(err)}`;
+    await finalizeRun(deps.runStore, ticketId, 'failed', undefined, failureReason).catch(
+      () => undefined,
+    );
+    throw err;
   } finally {
     // ONE export at the end of the run, on both pass and fail paths.
     await exportVerifyChecks(traceId, ticketId, pendingChecks);
@@ -508,12 +590,14 @@ async function finalizeRun(
   ticketId: string,
   status: 'passed' | 'failed',
   cacheHitRate?: number,
+  failureReason?: string,
 ): Promise<void> {
   if (!runStore) return;
   await runStore.upsertRun(ticketId, {
     status,
     finishedAt: new Date().toISOString(),
     ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+    ...(failureReason !== undefined ? { failureReason } : {}),
   });
 }
 

@@ -70,7 +70,10 @@ export interface SettledCall {
   costUsd: number;
 }
 
-/** A reservation left `usageUnknown` that reconcile may settle or release. */
+/**
+ * A reservation reconcile may settle or release: either a `usageUnknown` row
+ * or a plain `reserved` row that never recorded a cost.
+ */
 export interface UnknownReservation {
   callId: string;
   reservedUsd: number;
@@ -78,6 +81,8 @@ export interface UnknownReservation {
   model?: string;
   runId?: string;
   reason?: string;
+  /** True when the row carries `usageUnknown: true` (a timed-out call). */
+  usageUnknown?: boolean;
 }
 
 export interface ReconcileResult {
@@ -105,6 +110,23 @@ function readState(data: Record<string, unknown> | undefined): string {
   if (!data) return '';
   const value = data['state'];
   return typeof value === 'string' ? value : '';
+}
+
+/**
+ * True when a call document is a reservation reconcile may settle or release:
+ *  - `state === 'reserved'` + `usageUnknown === true` (a timed-out call whose
+ *    usage could not be determined), OR
+ *  - a PLAIN `state === 'reserved'` row that never recorded a cost
+ *    (`costUsd === 0`, `usageUnknown` unset/false) — e.g. a pod whose runner
+ *    exited before settling it.
+ *
+ * A reserved row that already carries a non-zero `costUsd` is mid-settlement
+ * and is left alone.
+ */
+function isReconcilableReservation(data: Record<string, unknown> | undefined): boolean {
+  if (readState(data) !== 'reserved') return false;
+  if (data?.['usageUnknown'] === true) return true;
+  return readNumber(data, 'costUsd') === 0;
 }
 
 export class DocumentSpendLedger {
@@ -373,10 +395,16 @@ export class DocumentSpendLedger {
   }
 
   /**
-   * Reconcile reservations left `usageUnknown` (e.g. a timed-out DAG node):
-   * they must never be held against the monthly cap forever.
+   * Reconcile reservations that were never settled: they must never be held
+   * against the monthly cap forever.
    *
-   * For each `state === 'reserved'` + `usageUnknown === true` call in `month`:
+   * Two row shapes are reconciled, under the EXACT same guards:
+   *  - `state === 'reserved'` + `usageUnknown === true` (a timed-out DAG node
+   *    whose usage could not be determined), and
+   *  - a PLAIN `state === 'reserved'` row (`costUsd === 0`, `usageUnknown`
+   *    unset/false) — e.g. a pod whose runner exited before settling it.
+   *
+   * For each such call in `month`:
    *  - the Job must be CONFIRMED gone (`isJobGone` returns true). While the Job
    *    may still be alive the reservation is left untouched — neither settled
    *    nor released;
@@ -444,6 +472,16 @@ export class DocumentSpendLedger {
         result.skipped.push(callId);
         continue;
       }
+      const tsMs = call.ts === undefined ? Number.NaN : Date.parse(call.ts);
+      const oldEnough = Number.isFinite(tsMs) && nowMs - tsMs >= maxAgeMs;
+      // A PLAIN `reserved` row (no `usageUnknown` flag) is only reconciled once
+      // it is at least `maxAgeMs` old: a younger one may still be a live pod
+      // that simply has not settled yet. `usageUnknown` rows keep their
+      // existing behavior (settle as soon as the Job is confirmed gone).
+      if (call.usageUnknown !== true && !oldEnough) {
+        result.skipped.push(callId);
+        continue;
+      }
       const resolved = await input.resolveCostUsd?.(call);
       if (resolved !== undefined && Number.isFinite(resolved) && resolved >= 0) {
         const settled = await this.settleUnknownReservation(
@@ -456,8 +494,6 @@ export class DocumentSpendLedger {
         else result.skipped.push(callId);
         continue;
       }
-      const tsMs = call.ts === undefined ? Number.NaN : Date.parse(call.ts);
-      const oldEnough = Number.isFinite(tsMs) && nowMs - tsMs >= maxAgeMs;
       if (oldEnough) {
         const released = await this.releaseUnknownReservation(
           input.month,
@@ -488,6 +524,12 @@ export class DocumentSpendLedger {
     return this.db.listCallIds(month);
   }
 
+  /**
+   * Read a reconcilable reservation: either a `usageUnknown` row or a PLAIN
+   * `reserved` row (`costUsd === 0`, `usageUnknown` unset/false). Anything
+   * else (settled, released, or a reserved row that already carries a cost)
+   * is not reconcilable and returns `undefined`.
+   */
   private async readUnknownReservation(
     month: string,
     callId: string,
@@ -495,14 +537,15 @@ export class DocumentSpendLedger {
     return this.db.transaction(async (tx): Promise<UnknownReservation | undefined> => {
       const snap = await tx.get(spendCallPath(month, callId));
       const data = snap.data();
-      if (readState(data) !== 'reserved' || data?.['usageUnknown'] !== true) return undefined;
-      const ts = data['ts'];
-      const model = data['model'];
-      const runId = data['runId'];
-      const reason = data['usageUnknownReason'];
+      if (!isReconcilableReservation(data)) return undefined;
+      const ts = data?.['ts'];
+      const model = data?.['model'];
+      const runId = data?.['runId'];
+      const reason = data?.['usageUnknownReason'];
       return {
         callId,
         reservedUsd: readNumber(data, 'reservedUsd'),
+        ...(data?.['usageUnknown'] === true ? { usageUnknown: true } : {}),
         ...(typeof ts === 'string' ? { ts } : {}),
         ...(typeof model === 'string' ? { model } : {}),
         ...(typeof runId === 'string' ? { runId } : {}),
@@ -523,7 +566,7 @@ export class DocumentSpendLedger {
       const monthSnap = await tx.get(monthPath);
       const callSnap = await tx.get(callPath);
       const existing = callSnap.data();
-      if (readState(existing) !== 'reserved' || existing?.['usageUnknown'] !== true) return false;
+      if (!isReconcilableReservation(existing)) return false;
       const totalUsd = readNumber(monthSnap.data(), 'totalUsd');
       const reservedUsd = readNumber(existing, 'reservedUsd');
       const prior: Record<string, unknown> = { ...(existing ?? {}) };
@@ -556,7 +599,7 @@ export class DocumentSpendLedger {
       const monthSnap = await tx.get(monthPath);
       const callSnap = await tx.get(callPath);
       const existing = callSnap.data();
-      if (readState(existing) !== 'reserved' || existing?.['usageUnknown'] !== true) return false;
+      if (!isReconcilableReservation(existing)) return false;
       const totalUsd = readNumber(monthSnap.data(), 'totalUsd');
       const reservedUsd = readNumber(existing, 'reservedUsd');
       tx.delete(callPath);
