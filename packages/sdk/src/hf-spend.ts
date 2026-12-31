@@ -290,13 +290,18 @@ export class HfSpendGuard {
     nodeId?: string;
     /** Cost reported by the HF router, when present. */
     hfCostUsd?: number;
+    /** Cost already settled per call by the runtime, when known. */
+    costUsd?: number;
+    /** Where `costUsd` came from, when the runtime settled it. */
+    costSource?: CostSource;
   } & PricedCall): Promise<{ costUsd: number; monthToDateUsd: number; duplicate: boolean; event: ModelCallEvent }> {
     assertCallId(input.callId);
-    // A router-reported cost IS the cost; only fall back to the price table
-    // when the router did not bill this call.
-    const costUsd = input.hfCostUsd ?? priceModelCall(input.model, input);
+    // A cost the runtime already settled per call wins; then a router-reported
+    // cost; only then fall back to the price table.
+    const costUsd = input.costUsd ?? input.hfCostUsd ?? priceModelCall(input.model, input);
     // A router-reported cost is `hf_billed`; a price-table cost is `computed`.
-    const costSource: CostSource = input.hfCostUsd !== undefined ? 'hf_billed' : 'computed';
+    const costSource: CostSource =
+      input.costSource ?? (input.hfCostUsd !== undefined ? 'hf_billed' : 'computed');
     const month = utcMonthId(this.now());
     const ts = this.now().toISOString();
     const settled = await this.ledger.settle({

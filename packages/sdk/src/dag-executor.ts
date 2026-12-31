@@ -73,7 +73,7 @@ export class DagExecutor {
     // Every execution gets its own attempt id: a repair attempt or a rerun in
     // the same month must reserve a FRESH pod cap instead of reusing a call id
     // that is already settled in the spend ledger.
-    const attemptId = randomBytes(4).toString('hex');
+    const attemptId = randomBytes(16).toString('hex');
     const nodeExecutions = new Map<string, NodeExecution>();
     const events: DagExecutionEvent[] = [];
     const control: RunControl = { failed: false, halted: false, denial: null, seq: 0 };
@@ -418,6 +418,8 @@ export class DagExecutor {
       outputTokens: usage.completionTokens,
       cachedInputTokens: usage.cachedTokens ?? 0,
       ...(usage.hfCostUsd !== undefined ? { hfCostUsd: usage.hfCostUsd } : {}),
+      ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}),
+      ...(usage.costSource !== undefined ? { costSource: usage.costSource } : {}),
     });
     const cacheHitRate =
       usage.promptTokens === 0 ? 0 : (usage.cachedTokens ?? 0) / usage.promptTokens;

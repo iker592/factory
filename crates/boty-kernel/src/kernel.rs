@@ -275,6 +275,10 @@ impl Kernel {
         write_meta(&meta_path, &meta)?;
 
         let mut last_assistant_text = String::new();
+        // Largest router-billed cost seen for a single call so far. The
+        // worst-case check before each call must not assume the next call is
+        // cheaper than what the router has actually been billing us.
+        let mut max_billed_call_usd = 0.0_f64;
 
         loop {
             if cancel.is_cancelled() {
@@ -375,7 +379,10 @@ impl Kernel {
                     config.pricing,
                 );
                 let over_cap = match worst {
-                    Some(worst) => meta.total_cost_usd + worst > cap,
+                    // The next call can cost at least as much as the router has
+                    // billed for a call so far, so the worst case is the larger
+                    // of the price-table worst case and the observed billed cost.
+                    Some(worst) => meta.total_cost_usd + worst.max(max_billed_call_usd) > cap,
                     None => true,
                 };
                 if over_cap {
@@ -488,7 +495,14 @@ impl Kernel {
             };
 
             let model_latency_ms = model_started.elapsed().as_millis() as u64;
-            let turn_cost_usd = calculate_cost_usd(&config.model, resp.usage, config.pricing);
+            let computed_cost_usd = calculate_cost_usd(&config.model, resp.usage, config.pricing);
+            // A call is charged at max(billed, computed): the router-reported
+            // cost is what we actually pay, and the price table is the floor.
+            let billed_cost_usd = resp.usage.hf_cost_usd.unwrap_or(0.0);
+            let turn_cost_usd = computed_cost_usd.max(billed_cost_usd);
+            if billed_cost_usd > max_billed_call_usd {
+                max_billed_call_usd = billed_cost_usd;
+            }
             {
                 let response_text = resp.content.clone().unwrap_or_default();
                 for kv in model_call_attributes(

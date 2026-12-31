@@ -102,6 +102,10 @@ export interface PodCallCost {
   costSource: 'hf_billed' | 'computed';
   /** Router-reported cost for this call, when present. */
   hfCostUsd?: number;
+  /** Tokens for this call, so the price-table cost can be recomputed. */
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
 }
 
 export interface GkeBotyJobResult {
@@ -232,6 +236,27 @@ export interface ParsedBotyLogs {
   /** Per-call cost source labels, in the order the pod reported them. */
   callCosts?: PodCallCost[];
   error?: string;
+}
+
+/**
+ * HTTP statuses on `POST /jobs` that prove the Job was never created: the
+ * apiserver rejected the request outright. Anything else (5xx, 409, timeouts,
+ * network errors) is ambiguous — the Job may exist and may already be spending.
+ */
+const DEFINITE_CREATE_FAILURE_STATUSES = new Set([400, 401, 403, 404, 422]);
+
+/** A non-2xx response from `POST /jobs`, carrying the HTTP status. */
+export class K8sCreateJobError extends Error {
+  readonly status: number;
+  constructor(status: number, body: string) {
+    super(`Kubernetes create Job failed (${status}): ${body}`);
+    this.name = 'K8sCreateJobError';
+    this.status = status;
+  }
+  /** True only when the apiserver definitely did not create the Job. */
+  get definiteFailure(): boolean {
+    return DEFINITE_CREATE_FAILURE_STATUSES.has(this.status);
+  }
 }
 
 /** Sanitize a string into a valid DNS-1123 Kubernetes name segment. */
@@ -521,6 +546,10 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
   let hfCostUsd: number | undefined;
   let meterCalls = 0;
   let billedCalls = 0;
+  // Cumulative counters from the previous meter line, so each call's own
+  // token counts can be derived (the meter reports run totals).
+  let prevOutputTokens = 0;
+  let prevCachedTokens = 0;
   const callCosts: PodCallCost[] = [];
   let error: string | undefined;
 
@@ -560,11 +589,25 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
       if (sawTokens) {
         usageKnown = true;
         meterCalls += 1;
+        // `context_tokens` is this call's prompt size; the output/cached
+        // counters are run totals, so diff them against the previous line.
+        const callInputTokens =
+          typeof parsed['context_tokens'] === 'number' &&
+          Number.isFinite(parsed['context_tokens'])
+            ? parsed['context_tokens']
+            : undefined;
+        const callOutputTokens = Math.max(0, completionTokens - prevOutputTokens);
+        const callCachedTokens = Math.max(0, cachedTokens - prevCachedTokens);
+        prevOutputTokens = completionTokens;
+        prevCachedTokens = cachedTokens;
         // Label the cost source PER CALL: a call the router billed is
         // `hf_billed`, a call priced from the table is `computed`.
         callCosts.push({
           costSource: callHfCost !== undefined ? 'hf_billed' : 'computed',
           ...(callHfCost !== undefined ? { hfCostUsd: callHfCost } : {}),
+          ...(callInputTokens !== undefined ? { inputTokens: callInputTokens } : {}),
+          cachedInputTokens: callCachedTokens,
+          outputTokens: callOutputTokens,
         });
       }
       if (callHfCost !== undefined) {
@@ -602,6 +645,50 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
       : {}),
     ...(callCosts.length > 0 ? { callCosts } : {}),
     ...(error !== undefined ? { error } : {}),
+  };
+}
+
+/**
+ * Settle a pod's cost PER CALL at max(billed, computed): a call the router
+ * billed is charged what the router billed (never less than the price table),
+ * and an unbilled call is charged the price table. Returns `undefined` when the
+ * per-call token counts are not known, so the caller can fall back to the
+ * pod-level totals.
+ */
+export function podCostFromCallCosts(
+  model: string,
+  callCosts: PodCallCost[],
+): { costUsd: number; costSource: 'hf_billed' | 'computed'; hfCostUsd?: number } | undefined {
+  if (callCosts.length === 0) return undefined;
+  let total = 0;
+  let billedTotal = 0;
+  let allBilled = true;
+  for (const call of callCosts) {
+    if (
+      call.inputTokens === undefined ||
+      call.outputTokens === undefined ||
+      call.cachedInputTokens === undefined
+    ) {
+      return undefined;
+    }
+    const computed = priceModelCall(model, {
+      inputTokens: call.inputTokens,
+      outputTokens: call.outputTokens,
+      cachedInputTokens: call.cachedInputTokens,
+    });
+    const billed = call.hfCostUsd;
+    if (billed === undefined) {
+      allBilled = false;
+      total += computed;
+    } else {
+      billedTotal += billed;
+      total += Math.max(billed, computed);
+    }
+  }
+  return {
+    costUsd: total,
+    costSource: allBilled ? 'hf_billed' : 'computed',
+    ...(allBilled ? { hfCostUsd: billedTotal } : {}),
   };
 }
 
@@ -781,7 +868,7 @@ export class GkeBotyRunner {
     });
     const text = await resp.text();
     if (!resp.ok) {
-      throw new Error(`Kubernetes create Job failed (${resp.status}): ${text}`);
+      throw new K8sCreateJobError(resp.status, text);
     }
     return JSON.parse(text) as K8sJobResponse;
   }
@@ -887,6 +974,26 @@ export class GkeBotyRunner {
   }
 
   /**
+   * After an ambiguous create error, make sure the Job is gone: delete it by
+   * name, and if the delete itself fails, confirm via GET that it does not
+   * exist (404). Never throws — the caller keeps the reservation either way.
+   */
+  private async cleanupAmbiguousCreate(jobName: string): Promise<void> {
+    try {
+      await this.deleteJob(jobName);
+      return;
+    } catch {
+      // Fall through: confirm the Job does not exist.
+    }
+    try {
+      await this.getJob(jobName);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes('(404)')) return;
+    }
+  }
+
+  /**
    * Launch an isolated headless `boty-kernel run` Job on GKE Autopilot, wait
    * for completion (or clean up on timeout), and return exit status + summary.
    */
@@ -900,12 +1007,12 @@ export class GkeBotyRunner {
       await this.createJob(manifest);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      // A definite API rejection (HTTP status) means the Job was never created.
-      if (message.startsWith('Kubernetes create Job failed (')) throw err;
-      // Anything else (network error, unreadable response) is ambiguous: the
-      // Job may exist and may already be spending. Keep the reservation and
-      // delete the Job through the runner's own runtime path.
-      await this.deleteJob(jobName).catch(() => undefined);
+      // Only 400/401/403/404/422 prove the Job was never created.
+      if (err instanceof K8sCreateJobError && err.definiteFailure) throw err;
+      // 5xx, 409, timeouts and network errors are ambiguous: the Job may exist
+      // and may already be spending. Keep the full reservation, then delete the
+      // Job by name — or confirm it does not exist.
+      await this.cleanupAmbiguousCreate(jobName);
       throw new RuntimeCallError(message, {
         usageUnknown: true,
         usageUnknownReason: 'k8s_create_error_ambiguous',
@@ -1094,7 +1201,7 @@ export class GkeBotyRuntime implements Runtime {
         : this.model;
     const runId = this.runId ?? this.ticketId;
     const callId =
-      request.callId ?? `${runId}:${this.role}:1:${randomBytes(4).toString('hex')}`;
+      request.callId ?? `${runId}:${this.role}:1:${randomBytes(16).toString('hex')}`;
 
     // Reserve the pod's cost limit up front, BEFORE the pod starts:
     // maxCostUsd = min($0.25, what's left under the monthly HF cap).
@@ -1150,23 +1257,35 @@ export class GkeBotyRuntime implements Runtime {
     }
 
     // Settle actual cost and release the unused reservation, on success AND failure.
+    let settledCostUsd: number | undefined;
+    let settledCostSource: 'hf_billed' | 'computed' | undefined;
     if (this.guard) {
       if (result.usageKnown) {
-        // A router-billed cost (when every call in the pod reported one) IS the
-        // cost; otherwise it is tokens times the pinned price table.
+        // Mixed pods settle PER CALL at max(billed, computed); when the
+        // per-call token counts are unknown, fall back to the pod totals.
+        const perCall =
+          result.callCosts !== undefined
+            ? podCostFromCallCosts(this.model, result.callCosts)
+            : undefined;
         const actualCostUsd =
+          perCall?.costUsd ??
           result.hfCostUsd ??
           priceModelCall(this.model, {
             inputTokens: result.usage.promptTokens,
             outputTokens: result.usage.completionTokens,
             cachedInputTokens: result.usage.cachedTokens ?? 0,
           });
+        const costSource =
+          perCall?.costSource ?? (result.hfCostUsd !== undefined ? 'hf_billed' : 'computed');
+        const hfCostUsd = perCall !== undefined ? perCall.hfCostUsd : result.hfCostUsd;
+        settledCostUsd = actualCostUsd;
+        settledCostSource = costSource;
         await this.guard
           .settlePodCall({
             callId,
             costUsd: actualCostUsd,
-            costSource: result.hfCostUsd !== undefined ? 'hf_billed' : 'computed',
-            ...(result.hfCostUsd !== undefined ? { hfCostUsd: result.hfCostUsd } : {}),
+            costSource,
+            ...(hfCostUsd !== undefined ? { hfCostUsd } : {}),
             ...(result.callCosts !== undefined ? { callCosts: result.callCosts } : {}),
           })
           .catch(() => undefined);
@@ -1186,6 +1305,8 @@ export class GkeBotyRuntime implements Runtime {
           usage: {
             ...result.usage,
             ...(result.hfCostUsd !== undefined ? { hfCostUsd: result.hfCostUsd } : {}),
+            ...(settledCostUsd !== undefined ? { costUsd: settledCostUsd } : {}),
+            ...(settledCostSource !== undefined ? { costSource: settledCostSource } : {}),
           },
         });
       }
@@ -1200,6 +1321,8 @@ export class GkeBotyRuntime implements Runtime {
       usage: {
         ...result.usage,
         ...(result.hfCostUsd !== undefined ? { hfCostUsd: result.hfCostUsd } : {}),
+        ...(settledCostUsd !== undefined ? { costUsd: settledCostUsd } : {}),
+        ...(settledCostSource !== undefined ? { costSource: settledCostSource } : {}),
       },
     };
   }

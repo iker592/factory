@@ -822,11 +822,241 @@ describe('per-pod cost limit', () => {
       const callDocs = [...db.docs.entries()].filter(([path]) =>
         path.startsWith(spendCallPath(MONTH, 'ticket-rerun:builder:1')),
       );
+      // The attempt id appended to the reservation call id is 128-bit (32 hex).
+      for (const [path] of callDocs) {
+        const attemptId = path.slice(path.lastIndexOf(':') + 1).replace(/\.json$/, '');
+        expect(attemptId).toMatch(/^[0-9a-f]{32}$/);
+      }
       expect(callDocs).toHaveLength(3);
       for (const [, doc] of callDocs) {
         expect(doc['state']).toBe('settled');
         expect(doc['costUsd'] as number).toBeGreaterThan(0);
       }
+    });
+  });
+
+  it('an ambiguous create error (500/504/409) keeps the $0.25 reservation and deletes the job', async () => {
+    for (const status of [500, 504, 409]) {
+      const db = new MemorySpendDb();
+      const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => DECEMBER,
+      });
+      const deletedUrls: string[] = [];
+      const fetchFn = vi.fn(
+        (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+          const url =
+            typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const method = init?.method ?? 'GET';
+          if (method === 'POST' && url.endsWith('/jobs')) {
+            // The apiserver created the Job but the response was lost/errored.
+            return Promise.resolve(textResponse('apiserver exploded', status));
+          }
+          if (method === 'DELETE' && url.includes('/jobs/')) {
+            deletedUrls.push(url);
+            return Promise.resolve(jsonResponse({ status: 'Success' }));
+          }
+          return Promise.resolve(textResponse('not found', 404));
+        },
+      );
+
+      const runner = new GkeBotyRunner({
+        clusterEndpoint: 'https://gke.test.local',
+        pollIntervalMs: 5,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+      });
+      const runtime = new GkeBotyRuntime({
+        runner,
+        ticketId: `ticket-ambig-${status}`,
+        role: 'builder',
+        model: QWEN,
+        guard,
+      });
+
+      await withTempDir(async testDir => {
+        const result = await new DagExecutor({
+          repoPath: testDir,
+          boardPath: join(testDir, 'board.jsonl'),
+          roleRuntimes: new Map([['builder', runtime]]),
+          hfSpend: { guard, runId: `ticket-ambig-${status}` },
+        }).execute(singleBuilderDag());
+
+        expect(result.success).toBe(false);
+        // The full $0.25 reservation is still held: the pod may have run.
+        expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(0.25, 10);
+        const callEntry = [...db.docs.entries()].find(([path]) =>
+          path.startsWith(spendCallPath(MONTH, `ticket-ambig-${status}:builder:1`)),
+        );
+        expect(callEntry?.[1]).toMatchObject({
+          state: 'reserved',
+          usageUnknown: true,
+          usageUnknownReason: 'k8s_create_error_ambiguous',
+          reservedUsd: 0.25,
+        });
+        // ...and the Job was deleted by name.
+        expect(deletedUrls).toHaveLength(1);
+        expect(deletedUrls[0]).toContain('/jobs/boty-ticket-ambig-');
+      });
+    }
+  });
+
+  it('a definite create rejection (403) releases the reservation and issues no delete', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => DECEMBER,
+    });
+    const deletedUrls: string[] = [];
+    const fetchFn = vi.fn(
+      (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.endsWith('/jobs')) {
+          return Promise.resolve(textResponse('Forbidden', 403));
+        }
+        if (method === 'DELETE' && url.includes('/jobs/')) {
+          deletedUrls.push(url);
+          return Promise.resolve(jsonResponse({ status: 'Success' }));
+        }
+        return Promise.resolve(textResponse('not found', 404));
+      },
+    );
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'ticket-403',
+      role: 'builder',
+      model: QWEN,
+      guard,
+    });
+
+    await withTempDir(async testDir => {
+      const result = await new DagExecutor({
+        repoPath: testDir,
+        boardPath: join(testDir, 'board.jsonl'),
+        roleRuntimes: new Map([['builder', runtime]]),
+        hfSpend: { guard, runId: 'ticket-403' },
+      }).execute(singleBuilderDag());
+      expect(result.success).toBe(false);
+      expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd']).toBeCloseTo(0, 10);
+      expect(deletedUrls).toHaveLength(0);
+    });
+  });
+
+  it('settles a MIXED pod per call at max(billed, computed)', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => DECEMBER,
+    });
+
+    // Call 1: router billed $0.03 (far above its price-table cost).
+    // Call 2: unbilled, 13_000 prompt tokens -> $0.00078 from the price table.
+    const unbilledComputed = priceModelCall(QWEN, {
+      inputTokens: 13_000,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+    });
+    expect(unbilledComputed).toBeCloseTo(0.00078, 12);
+    const expected = 0.03 + unbilledComputed;
+    expect(expected).toBeCloseTo(0.03078, 12);
+
+    const logs = [
+      JSON.stringify({ type: 'token_delta', turn: 1, delta: 'done' }),
+      JSON.stringify({
+        type: 'meter',
+        turn: 1,
+        context_tokens: 1_000,
+        input_tokens: 1_000,
+        cached_tokens: 0,
+        output_tokens: 100,
+        cost_usd: 0.03,
+        hf_cost_usd: 0.03,
+      }),
+      JSON.stringify({
+        type: 'meter',
+        turn: 2,
+        context_tokens: 13_000,
+        input_tokens: 14_000,
+        cached_tokens: 0,
+        output_tokens: 100,
+        cost_usd: expected,
+      }),
+      JSON.stringify({ type: 'done', stop_reason: 'completed', turns: 2, total_cost_usd: expected }),
+    ].join('\n');
+
+    const fetchFn = vi.fn(
+      (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.endsWith('/jobs')) {
+          return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+        }
+        if (method === 'GET' && url.includes('/jobs/')) {
+          return Promise.resolve(jsonResponse({ status: { succeeded: 1 } }));
+        }
+        if (method === 'GET' && url.includes('/pods?labelSelector=')) {
+          return Promise.resolve(
+            jsonResponse({
+              items: [
+                {
+                  metadata: { name: 'pod-1' },
+                  status: {
+                    containerStatuses: [{ name: 'boty-kernel', state: { terminated: { exitCode: 0 } } }],
+                  },
+                },
+              ],
+            }),
+          );
+        }
+        if (method === 'GET' && url.includes('/pods/pod-1/log')) {
+          return Promise.resolve(textResponse(logs));
+        }
+        return Promise.resolve(textResponse('not found', 404));
+      },
+    );
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'ticket-mixed',
+      role: 'builder',
+      model: QWEN,
+      guard,
+    });
+
+    await withTempDir(async testDir => {
+      const result = await new DagExecutor({
+        repoPath: testDir,
+        boardPath: join(testDir, 'board.jsonl'),
+        roleRuntimes: new Map([['builder', runtime]]),
+        hfSpend: { guard, runId: 'ticket-mixed' },
+      }).execute(singleBuilderDag());
+      expect(result.success).toBe(true);
+
+      const callDoc = [...db.docs.entries()].find(([path]) =>
+        path.startsWith(spendCallPath(MONTH, 'ticket-mixed:builder:1')),
+      )?.[1];
+      expect(callDoc?.['state']).toBe('settled');
+      // The exact computed figure: $0.03 billed + $0.00078 computed.
+      expect(callDoc?.['costUsd'] as number).toBeCloseTo(expected, 12);
+      expect(callDoc?.['costUsd'] as number).toBeCloseTo(0.03078, 12);
+      // A mixed pod is not a complete router bill.
+      expect(callDoc?.['costSource']).toBe('computed');
+      expect(db.docs.get(spendMonthPath(MONTH))?.['totalUsd'] as number).toBeCloseTo(expected, 12);
     });
   });
 

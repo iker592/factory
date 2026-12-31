@@ -122,6 +122,51 @@ fn chat_tool_call_chunks(
     ]
 }
 
+/// Like `chat_tool_call_chunks`, but the usage block carries a router-billed
+/// `cost` (USD) so the kernel sees a billed cost far above the price table.
+fn chat_tool_call_chunks_billed(
+    call_id: &str,
+    command: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    billed_cost_usd: f64,
+) -> Vec<String> {
+    let args = json!({ "command": command }).to_string();
+    vec![
+        json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": { "name": "bash", "arguments": args }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        })
+        .to_string(),
+        json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": 0 },
+                "cost": billed_cost_usd
+            }
+        })
+        .to_string(),
+        "[DONE]".to_string(),
+    ]
+}
+
 fn chat_text_chunks(
     tokens: &[&str],
     prompt_tokens: u64,
@@ -699,6 +744,62 @@ async fn test_max_cost_usd_hard_limit() {
         e,
         KernelEvent::Done { stop_reason, .. } if stop_reason == "max_cost_usd"
     )));
+}
+
+/// 5a2. The cap counts each call at max(billed, computed): a model that bills
+/// $0.20 per call under a $0.25 cap must stop after the FIRST call.
+#[tokio::test]
+async fn test_cap_counts_router_billed_cost() {
+    let (base_url, recorded) = spawn_mock_llm(Arc::new(|_call_idx, _req| {
+        MockReply::SseChunks(chat_tool_call_chunks_billed(
+            "call_billed",
+            "echo billed-turn",
+            1_000,
+            100,
+            0.20,
+        ))
+    }))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let config = RunConfig {
+        base_url,
+        model: "Qwen/Qwen4-35B-A3B:primeintellect".to_string(),
+        max_cost_usd: Some(0.25),
+        max_turns: 10,
+        ..RunConfig::default()
+    };
+
+    let out = Kernel::new()
+        .run_task(
+            "sess-billed-cap",
+            &session_dir,
+            &workdir,
+            &config,
+            "Do billed work",
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("billed cost cap stop should return Ok with stopped meta");
+
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        1,
+        "a $0.20 billed call under a $0.25 cap must stop after the first call"
+    );
+    assert_eq!(out.meta.turns, 1);
+    assert_eq!(out.meta.status, "stopped");
+    assert_eq!(out.meta.stop_reason.as_deref(), Some("max_cost_usd"));
+    assert!(
+        out.meta.total_cost_usd >= 0.20,
+        "the running total must count the billed cost, got {}",
+        out.meta.total_cost_usd
+    );
 }
 
 /// 5b. Worst-case check BEFORE the call: prompt tokens * input price +
