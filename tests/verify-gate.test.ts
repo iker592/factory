@@ -344,6 +344,42 @@ describe('GitHub check runs gate', () => {
     }
   });
 
+  it('a finished red check stops immediately with ci_failed (no deadline wait)', async () => {
+    // All six required checks are present and COMPLETED, but test-python is
+    // red. That is a definitive CI failure, not a wait-limit expiry: the gate
+    // must stop on the first poll with ci_failed so the repair loop can feed
+    // it back, without waiting for the deadline.
+    const failingRuns = REQUIRED_CI_CHECKS.map((name, index) =>
+      ghRun({ name, id: 1000 + index, conclusion: name === 'test-python' ? 'failure' : 'success' }),
+    );
+    let calls = 0;
+    const fetchFn = mockFetch((url: string) => {
+      if (url.includes('/check-runs')) {
+        calls += 1;
+        return Promise.resolve(jsonResponse({ check_runs: failingRuns }));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+    const outcome = await waitForCiChecks({
+      repo: 'iker592/factory',
+      headSha: HEAD_SHA,
+      token: 'ghp_test',
+      fetchFn,
+      now: (): number => 0,
+      sleep: (): Promise<void> => Promise.resolve(),
+      timeoutMs: 1_000_000,
+      pollIntervalMs: 500,
+    });
+    expect(outcome.passed).toBe(false);
+    if (!outcome.passed) {
+      expect(outcome.stoppedReason).toBe('ci_failed');
+      expect(outcome.missingChecks).toEqual([]);
+      expect(outcome.notPassedChecks).toEqual(['test-python']);
+    }
+    // Stopped on the first poll: the deadline was never approached.
+    expect(calls).toBe(1);
+  });
+
   it('code-review red with all six required checks green -> passes and surfaces findings', async () => {
     const reviewBody = 'Claude code-review found a potential bug in verify-gate.ts.';
     const fetchFn = mockFetch((url: string) => {

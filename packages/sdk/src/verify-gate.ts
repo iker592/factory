@@ -407,8 +407,14 @@ export async function collectCodeReviewFindings(
 
 /**
  * Poll GitHub check runs on the PR's exact head SHA until all REQUIRED_CI_CHECKS
- * are green or the wait limit expires. Timeout expiry is a clear not-passed
- * result (`stoppedReason: 'ci_timeout'`) — never `passed`.
+ * are green, every required check has finished red, or the wait limit expires.
+ *
+ * A FINISHED RED CHECK is a definitive failure: when every required check is
+ * present and completed but at least one latest trigger is not `success`, stop
+ * immediately with `stoppedReason: 'ci_failed'` instead of waiting for the
+ * deadline. The wait limit only applies while checks are still missing, queued,
+ * or in progress; expiry then yields `stoppedReason: 'ci_timeout'`. Neither
+ * outcome is ever `passed`.
  */
 export async function waitForCiChecks(options: CheckGateOptions): Promise<CheckGateOutcome> {
   const fetchFn = options.fetchFn ?? globalThis.fetch;
@@ -429,7 +435,7 @@ export async function waitForCiChecks(options: CheckGateOptions): Promise<CheckG
   const deadline = now() + timeoutMs;
   let polls = 0;
   let lastJudgement = { passed: false, missingChecks: [...REQUIRED_CI_CHECKS], notPassedChecks: [] as string[] };
-  let timedOut = true;
+  let stoppedByDeadline = true;
   let latestRuns: CheckRunLike[] = [];
 
   while (true) {
@@ -437,10 +443,19 @@ export async function waitForCiChecks(options: CheckGateOptions): Promise<CheckG
     polls += 1;
     lastJudgement = judgeCheckRuns(latestRuns);
     if (lastJudgement.passed) {
-      timedOut = false;
+      stoppedByDeadline = false;
       break;
     }
-    // Wait-limit expiry: stop polling once the deadline passes. A single poll
+    // Finished red check: every required check is present and completed, but
+    // at least one latest trigger is not `success`. That is a definitive CI
+    // failure — stop immediately so the repair loop can feed it back, instead
+    // of burning the whole wait limit and reporting ci_timeout.
+    if (lastJudgement.missingChecks.length === 0 && lastJudgement.notPassedChecks.length > 0) {
+      stoppedByDeadline = false;
+      break;
+    }
+    // Wait-limit expiry: only reached while checks are still missing, queued,
+    // or in progress. Stop polling once the deadline passes. A single poll
     // with a non-positive timeout still yields a clear not-passed result.
     if (polls > 1 && now() >= deadline) break;
     await sleep(pollIntervalMs);
@@ -478,7 +493,7 @@ export async function waitForCiChecks(options: CheckGateOptions): Promise<CheckG
   return {
     passed: false,
     headSha: options.headSha,
-    stoppedReason: timedOut ? 'ci_timeout' : 'ci_failed',
+    stoppedReason: stoppedByDeadline ? 'ci_timeout' : 'ci_failed',
     missingChecks: lastJudgement.missingChecks,
     notPassedChecks: lastJudgement.notPassedChecks,
     codeReview,

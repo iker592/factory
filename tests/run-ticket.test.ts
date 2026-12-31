@@ -591,6 +591,12 @@ describe('fail-closed verification (PR #26 findings)', () => {
       expect(result.started).toBe(true);
       if (result.started) {
         expect(result.success).toBe(false);
+        if (!result.success) {
+          // A finished RED test-python check is a definitive CI failure:
+          // the gate must report ci_failed (not ci_timeout) so the repair
+          // loop can feed the failure back to the builder.
+          expect(result.stoppedReason).toBe('ci_failed');
+        }
       }
       // runStore NEVER received status 'passed' in ANY write.
       expect(runs.writes.some(write => write.status === 'passed')).toBe(false);
@@ -670,6 +676,12 @@ describe('fail-closed verification (PR #26 findings)', () => {
       expect(result.started).toBe(true);
       if (result.started) {
         expect(result.success).toBe(false);
+        if (!result.success) {
+          // The fresh head SHA has a completed RED test-python check: the
+          // gate result must be ci_failed (red completed check), not
+          // ci_timeout.
+          expect(result.stoppedReason).toBe('ci_failed');
+        }
       }
       expect(runs.writes.some(write => write.status === 'passed')).toBe(false);
       expect(runs.runs.get('ticket-stale-sha')?.status).toBe('failed');
