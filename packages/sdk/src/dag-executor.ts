@@ -529,8 +529,10 @@ export class DagExecutor {
   ): Promise<unknown> {
     let handle: ReturnType<typeof setTimeout> | undefined;
     const grace = new Promise<undefined>((resolve) => {
+      // NOT unref'd: while we wait for the aborted runtime to clean up, this
+      // timer may be the only handle keeping the event loop alive. It is
+      // always cleared in the `finally` below.
       handle = setTimeout(() => resolve(undefined), ABORT_CLEANUP_GRACE_MS);
-      handle.unref();
     });
     try {
       return await Promise.race([
@@ -548,6 +550,12 @@ export class DagExecutor {
   /**
    * Race helper that clears its timer when the agent settles, so a 300s
    * timeout does not keep the process alive after the node finishes.
+   *
+   * The timer is deliberately NOT unref'd: while a node is awaiting its
+   * runtime, this timer may be the only handle keeping the event loop alive,
+   * and unref'ing it lets the process exit mid-await (the early-exit
+   * regression). `clear()` is called from the node's `finally`, so the timer
+   * never outlives the node.
    *
    * The returned `signal` is aborted when the timeout fires, so a runtime that
    * owns remote work (a GKE Job) can stop polling, clean up and settle usage
@@ -572,14 +580,13 @@ export class DagExecutor {
         },
         ms,
       );
-      // Do not keep the event loop alive solely for this timer.
-      handle.unref();
     });
     return {
       promise,
       signal: controller.signal,
       clear: (): void => {
         if (handle !== undefined) clearTimeout(handle);
+        handle = undefined;
       },
     };
   }

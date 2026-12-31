@@ -49,6 +49,7 @@ import type {
   NotionClient,
   Runtime,
   RunStore,
+  RunSummaryDoc,
   TicketDagDeps,
   TicketRunResult,
   TranscriptStore,
@@ -308,35 +309,79 @@ export async function runTicket(
     onPrUrl,
   };
   const result = await runTicketDag(ticketId, dagDeps);
-  if (!result.started) {
-    console.log(JSON.stringify({
-      ticketId: result.ticketId,
-      started: false,
-      reason: result.reason,
-      monthToDateUsd: result.monthToDateUsd,
-      estimateUsd: result.estimateUsd,
-      capUsd: result.capUsd,
-    }));
-    return result;
-  }
+  const finalResult: TicketRunResult = withCapturedPrUrl(result, capturedPrUrl);
+  // ALWAYS emit exactly one single-line JSON result summary on stdout, on
+  // success as well as on failure/not-started, so the Cloud Run Job log (and
+  // the entrypoint) can always tell what happened.
+  console.log(JSON.stringify(resultSummary(finalResult)));
+  return finalResult;
+}
 
-  if (!result.success) {
-    console.log(JSON.stringify({
-      ticketId: result.ticketId,
-      started: true,
-      success: false,
-      ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
-    }));
-    return result;
-  }
-
+/**
+ * Attach the PR URL captured by the GitHub CI gate to a successful result, so
+ * a passing run always surfaces `prUrl` even when the gate opened the PR.
+ */
+function withCapturedPrUrl(result: TicketRunResult, capturedPrUrl: string | undefined): TicketRunResult {
+  if (!result.started || !result.success) return result;
   const prUrl = result.prUrl ?? capturedPrUrl;
   return prUrl !== undefined ? { ...result, prUrl } : result;
 }
 
-/** True when the CLI should exit non-zero for this ticket result. */
+/**
+ * The single-line JSON result summary printed when `runTicket` finishes.
+ * `ok` is the CLI exit decision, so a log reader never has to re-derive it.
+ */
+export function resultSummary(result: TicketRunResult): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    type: 'run_ticket_result',
+    ticketId: result.ticketId,
+    started: result.started,
+    ok: !shouldExitNonZero(result),
+  };
+  if (!result.started) {
+    return {
+      ...base,
+      reason: result.reason,
+      monthToDateUsd: result.monthToDateUsd,
+      estimateUsd: result.estimateUsd,
+      capUsd: result.capUsd,
+    };
+  }
+  if (!result.success) {
+    return {
+      ...base,
+      success: false,
+      ...(result.stoppedReason !== undefined ? { stoppedReason: result.stoppedReason } : {}),
+      ...(result.failureReason !== undefined ? { failureReason: result.failureReason } : {}),
+      ...(result.unsettledNodes !== undefined ? { unsettledNodes: result.unsettledNodes } : {}),
+    };
+  }
+  return {
+    ...base,
+    success: true,
+    ...(result.prUrl !== undefined ? { prUrl: result.prUrl } : {}),
+  };
+}
+
+/**
+ * True when the CLI should exit non-zero for this ticket result: admission was
+ * refused, the DAG failed, or any DAG node was left unsettled (still
+ * `pending`/`running`/`ready`) when the run finished.
+ */
 export function shouldExitNonZero(result: TicketRunResult): boolean {
-  return !result.started || result.success === false;
+  if (!result.started) return true;
+  if (result.success === false) return true;
+  // A successful DAG that still left nodes unsettled is NOT a success.
+  const unsettled = (result as { unsettledNodes?: string[] }).unsettledNodes;
+  return (unsettled?.length ?? 0) > 0;
+}
+
+/**
+ * True when a `run-ticket` invocation must exit non-zero because it produced
+ * no result JSON at all (e.g. the process died before printing a summary).
+ */
+export function shouldExitNonZeroForMissingResult(result: TicketRunResult | undefined): boolean {
+  return result === undefined;
 }
 
 /**
@@ -392,6 +437,97 @@ export async function reconcileSpendAtStartup(
 }
 
 /**
+ * A run can never legitimately stay `running` longer than this: the longest
+ * ticket DAG (builder 600s + verifier 600s + reviewer 300s, plus repair
+ * attempts and CI waits) is well under 45 minutes. Anything older whose runner
+ * is gone is stale.
+ */
+export const RUN_MAX_LIFETIME_MS = 45 * 60 * 1000;
+
+/** Default `isExecutionGone`: a run older than the max lifetime is gone. */
+export function buildExecutionGoneCheck(
+  now: Date,
+  maxLifetimeMs: number = RUN_MAX_LIFETIME_MS,
+): (run: { runId: string; doc: Partial<RunSummaryDoc> }) => boolean {
+  return (run: { runId: string; doc: Partial<RunSummaryDoc> }): boolean => {
+    const createdAt = run.doc.createdAt;
+    const createdMs = createdAt === undefined ? Number.NaN : Date.parse(createdAt);
+    if (!Number.isFinite(createdMs)) return false;
+    return now.getTime() - createdMs >= maxLifetimeMs;
+  };
+}
+
+export interface SweepStaleRunningRunsOptions {
+  /** The ticket currently being started: never swept. */
+  currentTicketId?: string;
+  now?: Date;
+  /** Injectable "the runner/execution is confirmed gone" check. */
+  isExecutionGone?: (run: { runId: string; doc: Partial<RunSummaryDoc> }) => boolean;
+  maxLifetimeMs?: number;
+}
+
+/**
+ * Fail every run left in `status: 'running'` whose runner is confirmed gone,
+ * so a run whose runner exited without finalizing is NEVER stuck `running`
+ * forever (the proof #1 regression: run 4476a024-... stayed `running`).
+ *
+ * A run is swept only when `isExecutionGone` confirms it (default: its
+ * `createdAt` is older than `RUN_MAX_LIFETIME_MS`, 45 minutes). The ticket
+ * currently being started is always excluded.
+ *
+ * Never throws: a sweep failure must not stop a ticket run.
+ */
+export async function sweepStaleRunningRuns(
+  runStore: RunStore | undefined,
+  options: SweepStaleRunningRunsOptions = {},
+): Promise<Array<{ runId: string; failureReason: string }>> {
+  const swept: Array<{ runId: string; failureReason: string }> = [];
+  if (!runStore?.listRunningRuns) return swept;
+  const now = options.now ?? new Date();
+  const isGone =
+    options.isExecutionGone ??
+    buildExecutionGoneCheck(now, options.maxLifetimeMs ?? RUN_MAX_LIFETIME_MS);
+  let running: Array<{ runId: string; doc: Partial<RunSummaryDoc> }>;
+  try {
+    running = await runStore.listRunningRuns();
+  } catch (err) {
+    console.error(JSON.stringify({
+      type: 'stale_running_runs_sweep_failed',
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    return swept;
+  }
+  for (const run of running) {
+    if (run.doc.status !== 'running') continue;
+    if (options.currentTicketId !== undefined && run.runId === options.currentTicketId) continue;
+    if (!isGone(run)) continue;
+    const failureReason = 'stale_running_run: runner exited without finalizing';
+    try {
+      await runStore.upsertRun(run.runId, {
+        status: 'failed',
+        finishedAt: now.toISOString(),
+        failureReason,
+      });
+      swept.push({ runId: run.runId, failureReason });
+    } catch (err) {
+      console.error(JSON.stringify({
+        type: 'stale_running_run_sweep_failed',
+        runId: run.runId,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }
+  if (swept.length > 0) {
+    console.log(JSON.stringify({
+      type: 'stale_running_runs_swept',
+      count: swept.length,
+      runs: swept,
+    }));
+  }
+  return swept;
+}
+
+/**
  * Build production TicketDagDeps: Firestore runs + events, GCS transcripts.
  * Factories are injectable for unit tests (no live GCP).
  */
@@ -410,6 +546,11 @@ export async function productionDeps(
   // Reconcile usageUnknown holds for the current and previous month so a
   // timed-out pod's reservation is never stuck against the cap forever.
   await reconcileSpendAtStartup(guardDeps.guard);
+
+  // Fail any run left `running` by a runner that exited without finalizing it
+  // (never the ticket we are about to start). Non-fatal: a sweep failure must
+  // not stop this ticket run.
+  await sweepStaleRunningRuns(runStore, { currentTicketId: ticketId });
 
   const notionClient = resolveNotionClient(factories);
   const ticket = notionClient ? await notionClient.getTicket(ticketId) : null;
@@ -474,11 +615,23 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   runTicket(ticketId)
     .then(result => {
-      if (shouldExitNonZero(result)) {
+      // No result JSON at all is a failure too: the entrypoint must never
+      // report success for a run that produced nothing.
+      if (shouldExitNonZero(result) || shouldExitNonZeroForMissingResult(result)) {
         process.exitCode = 1;
       }
     })
-    .catch(err => {
+    .catch((err: unknown) => {
+      // Even a crash must leave ONE single-line result JSON in the log, so the
+      // entrypoint (and any log reader) can always tell what happened.
+      console.log(JSON.stringify({
+        type: 'run_ticket_result',
+        ticketId,
+        started: true,
+        ok: false,
+        success: false,
+        failureReason: `runner_error: ${err instanceof Error ? err.message : String(err)}`,
+      }));
       console.error('Run ticket failed:', err);
       process.exit(1);
     });
