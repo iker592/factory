@@ -5,11 +5,11 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from boty_bench.cli import main
+from boty_bench.cli import main, parse_args
 
 
 def _make_task(root: Path, task_id: str) -> None:
@@ -22,6 +22,10 @@ def _make_task(root: Path, task_id: str) -> None:
 
 
 class TestListTasks(unittest.TestCase):
+    def test_parse_args_sets_list_tasks_flag(self) -> None:
+        self.assertFalse(parse_args([]).list_tasks)
+        self.assertTrue(parse_args(["--list-tasks"]).list_tasks)
+
     def test_list_all_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -29,10 +33,12 @@ class TestListTasks(unittest.TestCase):
             _make_task(root, "02-beta")
 
             stdout = io.StringIO()
-            with mock.patch("boty_bench.cli.run_benchmark") as bench:
-                with mock.patch("boty_bench.cli.write_reports") as writer:
-                    with redirect_stdout(stdout):
-                        rc = main(["--list-tasks", "--tasks-dir", str(root)])
+            with (
+                mock.patch("boty_bench.cli.run_benchmark") as bench,
+                mock.patch("boty_bench.cli.write_reports") as writer,
+                redirect_stdout(stdout),
+            ):
+                rc = main(["--list-tasks", "--tasks-dir", str(root)])
 
             self.assertEqual(rc, 0)
             self.assertEqual(stdout.getvalue().splitlines(), ["01-alpha", "02-beta"])
@@ -46,34 +52,52 @@ class TestListTasks(unittest.TestCase):
             _make_task(root, "02-beta")
 
             stdout = io.StringIO()
-            with redirect_stdout(stdout):
-                rc = main(
-                    ["--list-tasks", "--tasks-dir", str(root), "--tasks", "02-beta"]
-                )
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = main(["--list-tasks", "--tasks-dir", str(root), "--tasks", "02-beta"])
 
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 0, stderr.getvalue())
             self.assertEqual(stdout.getvalue().splitlines(), ["02-beta"])
+
+    def test_list_tasks_unknown_task_returns_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_task(root, "01-alpha")
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = main(["--list-tasks", "--tasks-dir", str(root), "--tasks", "nope"])
+
+            self.assertEqual(rc, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("Error:", stderr.getvalue())
 
     def test_list_tasks_missing_dir_returns_2_without_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             missing = Path(tmp) / "nope"
 
-            with mock.patch("boty_bench.cli.run_benchmark") as bench:
-                with mock.patch("boty_bench.cli.write_reports") as writer:
-                    stderr = io.StringIO()
-                    with mock.patch("sys.stderr", stderr):
-                        rc = main(
-                            [
-                                "--list-tasks",
-                                "--tasks-dir",
-                                str(missing),
-                                "--output-dir",
-                                str(out_dir),
-                            ]
-                        )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                mock.patch("boty_bench.cli.run_benchmark") as bench,
+                mock.patch("boty_bench.cli.write_reports") as writer,
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                rc = main(
+                    [
+                        "--list-tasks",
+                        "--tasks-dir",
+                        str(missing),
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                )
 
             self.assertEqual(rc, 2)
+            self.assertEqual(stdout.getvalue(), "")
             bench.assert_not_called()
             writer.assert_not_called()
             self.assertFalse(out_dir.exists())
