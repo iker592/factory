@@ -202,7 +202,10 @@ fn count_overlapping_matches(haystack: &str, needle: &str) -> usize {
 
 /// Apply a unified diff (one or more files) inside `workdir`.
 pub fn apply_unified_diff(workdir: &Path, diff: &str) -> Result<Vec<EditOutcome>, EditError> {
-    let mut outcomes = Vec::new();
+    // Phase 1: validate every file in the diff and compute its new contents
+    // without touching the filesystem. Nothing is written unless the whole
+    // diff applies cleanly.
+    let mut pending: Vec<(PathBuf, String, usize)> = Vec::new();
     let lines: Vec<&str> = diff.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
@@ -308,18 +311,24 @@ pub fn apply_unified_diff(workdir: &Path, diff: &str) -> Result<Vec<EditOutcome>
         if had_trailing_newline {
             updated.push('\n');
         }
-        std::fs::write(&target, updated.as_bytes()).map_err(|e| EditError::Io(e.to_string()))?;
-        outcomes.push(EditOutcome {
-            path: target,
-            bytes_changed: updated.len().abs_diff(original.len()),
-            created: false,
-            replaced: 1,
-        });
+        pending.push((target, updated, original.len()));
     }
-    if outcomes.is_empty() {
+    if pending.is_empty() {
         return Err(EditError::InvalidArgs(
             "diff contained no file changes".to_string(),
         ));
+    }
+
+    // Phase 2: every file validated, so write them all.
+    let mut outcomes = Vec::with_capacity(pending.len());
+    for (target, updated, original_len) in pending {
+        std::fs::write(&target, updated.as_bytes()).map_err(|e| EditError::Io(e.to_string()))?;
+        outcomes.push(EditOutcome {
+            path: target,
+            bytes_changed: updated.len().abs_diff(original_len),
+            created: false,
+            replaced: 1,
+        });
     }
     Ok(outcomes)
 }
@@ -557,6 +566,62 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
             "one\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn multi_file_diff_is_atomic_when_second_file_fails() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("one.txt"), "alpha\nbeta\n").unwrap();
+        std::fs::write(dir.path().join("two.txt"), "gamma\ndelta\n").unwrap();
+        // File one applies cleanly; file two's context does not match.
+        let diff = "--- a/one.txt\n+++ b/one.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+ALPHA\n\
+                    --- a/two.txt\n+++ b/two.txt\n@@ -1,2 +1,2 @@\n nope\n-delta\n+DELTA\n";
+        let err = apply_unified_diff(dir.path(), diff).unwrap_err();
+        assert!(matches!(err, EditError::NoMatch(_)), "got {err:?}");
+        assert!(err.to_string().contains("two.txt"), "got {err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("one.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("two.txt")).unwrap(),
+            "gamma\ndelta\n"
+        );
+    }
+
+    #[test]
+    fn multi_file_diff_is_atomic_when_second_file_is_missing() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("one.txt"), "alpha\nbeta\n").unwrap();
+        let diff = "--- a/one.txt\n+++ b/one.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+ALPHA\n\
+                    --- a/ghost.txt\n+++ b/ghost.txt\n@@ -1,1 +1,1 @@\n-x\n+y\n";
+        let err = apply_unified_diff(dir.path(), diff).unwrap_err();
+        assert!(matches!(err, EditError::MissingFile(_)), "got {err:?}");
+        assert!(err.to_string().contains("ghost.txt"), "got {err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("one.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+        assert!(!dir.path().join("ghost.txt").exists());
+    }
+
+    #[test]
+    fn multi_file_diff_applies_all_files_when_valid() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("one.txt"), "alpha\nbeta\n").unwrap();
+        std::fs::write(dir.path().join("two.txt"), "gamma\ndelta\n").unwrap();
+        let diff = "--- a/one.txt\n+++ b/one.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+ALPHA\n\
+                    --- a/two.txt\n+++ b/two.txt\n@@ -1,2 +1,2 @@\n gamma\n-delta\n+DELTA\n";
+        let outcomes = apply_unified_diff(dir.path(), diff).expect("diff");
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("one.txt")).unwrap(),
+            "alpha\nALPHA\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("two.txt")).unwrap(),
+            "gamma\nDELTA\n"
         );
     }
 
