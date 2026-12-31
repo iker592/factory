@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::pricing::ModelPrice;
 
@@ -36,6 +37,13 @@ impl Mode {
             _ => None,
         }
     }
+}
+
+/// Configuration errors that must abort a run instead of being ignored.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error("invalid BOTY_MODE value {0:?}: expected 'freehand' or 'standard'")]
+    InvalidMode(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -123,13 +131,16 @@ impl RunConfig {
         self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)
     }
 
-    /// Effective tool mode: `BOTY_MODE` overrides the config `mode` when set
-    /// to a recognised value.
-    pub fn resolved_mode(&self) -> Mode {
-        std::env::var("BOTY_MODE")
-            .ok()
-            .and_then(|v| Mode::parse(&v))
-            .unwrap_or(self.mode)
+    /// Effective tool mode: `BOTY_MODE` overrides the config `mode` when set.
+    /// An empty or unrecognised value is an error, never silently ignored.
+    pub fn resolved_mode(&self) -> Result<Mode, ConfigError> {
+        match std::env::var("BOTY_MODE") {
+            Err(std::env::VarError::NotPresent) => Ok(self.mode),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(ConfigError::InvalidMode("<non-unicode>".to_string()))
+            }
+            Ok(raw) => Mode::parse(&raw).ok_or(ConfigError::InvalidMode(raw)),
+        }
     }
 
     pub fn resolved_api_key(&self) -> Option<String> {
@@ -146,5 +157,46 @@ impl RunConfig {
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serialises the tests that mutate the process-wide `BOTY_MODE` variable.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_boty_mode<T>(value: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("BOTY_MODE").ok();
+        match value {
+            Some(v) => std::env::set_var("BOTY_MODE", v),
+            None => std::env::remove_var("BOTY_MODE"),
+        }
+        let out = f();
+        match previous {
+            Some(v) => std::env::set_var("BOTY_MODE", v),
+            None => std::env::remove_var("BOTY_MODE"),
+        }
+        out
+    }
+
+    #[test]
+    fn unknown_or_empty_boty_mode_is_an_error() {
+        let config = RunConfig::default();
+        for bad in ["", "   ", "bogus", "standrad"] {
+            let err = with_boty_mode(Some(bad), || config.resolved_mode())
+                .expect_err("unknown BOTY_MODE must be rejected");
+            assert_eq!(err, ConfigError::InvalidMode(bad.to_string()));
+        }
+        assert_eq!(
+            with_boty_mode(Some("standard"), || config.resolved_mode()).unwrap(),
+            Mode::Standard
+        );
+        assert_eq!(
+            with_boty_mode(None, || config.resolved_mode()).unwrap(),
+            Mode::Freehand
+        );
     }
 }

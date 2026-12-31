@@ -64,6 +64,8 @@ pub enum KernelError {
     Transcript(#[from] TranscriptError),
     #[error("LLM error: {0}")]
     Llm(#[from] LlmError),
+    #[error("config error: {0}")]
+    Config(#[from] crate::config::ConfigError),
 }
 
 #[derive(Debug, Deserialize)]
@@ -614,7 +616,7 @@ impl Kernel {
             let mut was_cancelled = false;
             let mut tool_messages = Vec::with_capacity(resp.tool_calls.len());
 
-            let mode = config.resolved_mode();
+            let mode = config.resolved_mode()?;
             for tc in &resp.tool_calls {
                 if tc.function.name == "edit" && mode == Mode::Standard {
                     let msg = run_edit_tool_call(tc, turn, workdir, &turn_span, trace, &on_event);

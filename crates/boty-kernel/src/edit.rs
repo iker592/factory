@@ -155,7 +155,7 @@ pub fn apply_edit(workdir: &Path, req: &EditRequest) -> Result<EditOutcome, Edit
         return Err(EditError::MissingFile(display));
     }
     let original = std::fs::read_to_string(&target).map_err(|e| EditError::Io(e.to_string()))?;
-    let count = original.matches(old).count();
+    let count = count_overlapping_matches(&original, old);
     match count {
         0 => return Err(EditError::NoMatch(display)),
         1 => {}
@@ -174,6 +174,30 @@ pub fn apply_edit(workdir: &Path, req: &EditRequest) -> Result<EditOutcome, Edit
         created: false,
         replaced: 1,
     })
+}
+
+/// Count every occurrence of `needle` in `haystack`, including overlapping
+/// ones (`aa` in `aaa` counts twice), so ambiguous edits are rejected.
+fn count_overlapping_matches(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(pos) = haystack[from..].find(needle) {
+        count += 1;
+        // Advance by one character so overlapping matches are also counted.
+        let step = haystack[from + pos..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        from += pos + step;
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    count
 }
 
 /// Apply a unified diff (one or more files) inside `workdir`.
@@ -210,7 +234,7 @@ pub fn apply_unified_diff(workdir: &Path, diff: &str) -> Result<Vec<EditOutcome>
         let mut offset: isize = 0;
 
         while i < lines.len() && lines[i].starts_with("@@") {
-            let (old_start, old_len) = parse_hunk_header(lines[i])?;
+            let (old_start, old_len, new_len) = parse_hunk_header(lines[i])?;
             i += 1;
             let mut hunk: Vec<(char, String)> = Vec::new();
             while i < lines.len() {
@@ -229,7 +253,25 @@ pub fn apply_unified_diff(workdir: &Path, diff: &str) -> Result<Vec<EditOutcome>
                 hunk.push((tag, text));
                 i += 1;
             }
+            // A hunk whose body is shorter (or longer) than its header claims
+            // means the diff was truncated or is malformed: refuse it instead
+            // of applying a partial change.
+            let old_seen = hunk.iter().filter(|(t, _)| *t != '+').count();
+            let new_seen = hunk.iter().filter(|(t, _)| *t != '-').count();
+            if old_seen != old_len || new_seen != new_len {
+                return Err(EditError::InvalidArgs(format!(
+                    "{raw_path}: hunk at line {old_start} declares -{old_len} +{new_len} \
+                     but contains -{old_seen} +{new_seen} (truncated or malformed diff)"
+                )));
+            }
             let start = (old_start as isize - 1 + offset).max(0) as usize;
+            if start > file_lines.len() {
+                return Err(EditError::InvalidArgs(format!(
+                    "{raw_path}: hunk starts at line {} but the file has only {} lines",
+                    start + 1,
+                    file_lines.len()
+                )));
+            }
             let mut cursor = start;
             let mut out: Vec<String> = Vec::new();
             for (tag, text) in &hunk {
@@ -260,7 +302,6 @@ pub fn apply_unified_diff(workdir: &Path, diff: &str) -> Result<Vec<EditOutcome>
             let removed = cursor - start;
             file_lines.splice(start..cursor, out.iter().cloned());
             offset += out.len() as isize - removed as isize;
-            let _ = old_len;
         }
 
         let mut updated = file_lines.join("\n");
@@ -290,24 +331,41 @@ fn strip_diff_prefix(header: &str) -> &str {
         .unwrap_or(h)
 }
 
-fn parse_hunk_header(line: &str) -> Result<(usize, usize), EditError> {
+/// Parse `@@ -old_start,old_len +new_start,new_len @@` into
+/// `(old_start, old_len, new_len)`.
+fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize), EditError> {
     let inner = line
         .trim_start_matches("@@")
         .split("@@")
         .next()
         .unwrap_or("")
         .trim();
-    let old = inner
-        .split_whitespace()
+    let mut fields = inner.split_whitespace();
+    let old = fields
         .next()
         .and_then(|s| s.strip_prefix('-'))
         .ok_or_else(|| EditError::InvalidArgs(format!("bad hunk header: {line}")))?;
-    let mut parts = old.split(',');
+    let new = fields
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .ok_or_else(|| EditError::InvalidArgs(format!("bad hunk header: {line}")))?;
+    let (start, len) = parse_range(old, line)?;
+    let (_new_start, new_len) = parse_range(new, line)?;
+    Ok((start, len, new_len))
+}
+
+fn parse_range(range: &str, line: &str) -> Result<(usize, usize), EditError> {
+    let mut parts = range.split(',');
     let start: usize = parts
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| EditError::InvalidArgs(format!("bad hunk header: {line}")))?;
-    let len: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let len: usize = match parts.next() {
+        Some(v) => v
+            .parse()
+            .map_err(|_| EditError::InvalidArgs(format!("bad hunk header: {line}")))?,
+        None => 1,
+    };
     Ok((start, len))
 }
 
@@ -472,6 +530,57 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
             "one\nthree\n"
+        );
+    }
+
+    #[test]
+    fn truncated_diff_is_rejected() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("t.txt"), "one\ntwo\nthree\n").unwrap();
+        // Header claims 3 old / 3 new lines but the body stops after two.
+        let diff = "--- a/t.txt\n+++ b/t.txt\n@@ -1,3 +1,3 @@\n one\n-two\n";
+        let err = apply_unified_diff(dir.path(), diff).unwrap_err();
+        assert!(matches!(err, EditError::InvalidArgs(_)), "got {err:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
+    fn insertion_past_eof_is_an_error() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("t.txt"), "one\ntwo\n").unwrap();
+        let diff = "--- a/t.txt\n+++ b/t.txt\n@@ -10,0 +11,1 @@\n+ten\n";
+        let err = apply_unified_diff(dir.path(), diff).unwrap_err();
+        assert!(matches!(err, EditError::InvalidArgs(_)), "got {err:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn overlapping_matches_count_as_multiple() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("a.txt"), "aaa\n").unwrap();
+        let err = apply_edit(
+            dir.path(),
+            &EditRequest {
+                path: "a.txt".to_string(),
+                old_string: Some("aa".to_string()),
+                new_string: Some("b".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, EditError::MultipleMatches { count, .. } if count >= 2),
+            "got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "aaa\n"
         );
     }
 }

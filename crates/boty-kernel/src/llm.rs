@@ -22,6 +22,8 @@ pub enum LlmError {
     Parse(String),
     #[error("request cancelled")]
     Cancelled,
+    #[error("config error: {0}")]
+    Config(#[from] crate::config::ConfigError),
 }
 
 #[derive(Debug, Clone)]
@@ -87,11 +89,12 @@ impl LlmClient {
     {
         let base = config.base_url.trim_end_matches('/');
         let url = format!("{base}/chat/completions");
+        let mode = config.resolved_mode()?;
 
         let mut payload = json!({
             "model": config.model,
             "messages": messages,
-            "tools": tool_schemas_chat(config.resolved_mode()),
+            "tools": tool_schemas_chat(mode),
             "stream": true,
             "stream_options": { "include_usage": true }
         });
@@ -221,12 +224,13 @@ impl LlmClient {
     {
         let base = config.base_url.trim_end_matches('/');
         let url = format!("{base}/responses");
+        let mode = config.resolved_mode()?;
 
         let input_items = messages_to_responses_input(messages);
         let mut payload = json!({
             "model": config.model,
             "input": input_items,
-            "tools": tool_schemas_responses(config.resolved_mode()),
+            "tools": tool_schemas_responses(mode),
             "stream": true
         });
         if let Some(temp) = config.temperature {
