@@ -30,6 +30,7 @@ import {
   createTicketRoleRuntimes,
   defaultTicketDag,
   ensureGitHubPullRequest,
+  generateTraceId,
   readBotyExecutionMode,
   resolvePullRequestHeadSha,
   resolveTicketRepo,
@@ -59,7 +60,7 @@ export interface ProductionStorageFactories {
   }>;
   createRoleRuntimes?: (
     ticketId: string,
-    context?: { repo: string; branch: string; baseBranch: string },
+    context?: { repo: string; branch: string; baseBranch: string; traceId?: string },
   ) => Map<string, Runtime>;
   createNotionClient?: () => NotionClient | null;
   fetchFn?: typeof fetch;
@@ -358,9 +359,12 @@ export async function productionDeps(
     const messages = validation.errors.map(error => error.message).join('; ');
     throw new Error(`Ticket DAG is invalid: ${messages}`);
   }
+  // One trace id per ticket run: shared by every GKE pod and persisted on
+  // runs/{runId} so factory-ui can link straight to Cloud Trace Explorer.
+  const traceId = process.env['BOTY_TRACE_ID']?.trim() || generateTraceId();
   const roleRuntimes = factories.createRoleRuntimes
-    ? factories.createRoleRuntimes(ticketId, { repo, branch, baseBranch })
-    : createTicketRoleRuntimes(ticketId, { repo, branch, baseBranch });
+    ? factories.createRoleRuntimes(ticketId, { repo, branch, baseBranch, traceId })
+    : createTicketRoleRuntimes(ticketId, { repo, branch, baseBranch, traceId });
   return {
     guard: guardDeps.guard,
     nextCall: guardDeps.nextCall,
@@ -376,6 +380,7 @@ export async function productionDeps(
     eventSink,
     transcriptStore,
     runStore,
+    traceId,
   };
 }
 

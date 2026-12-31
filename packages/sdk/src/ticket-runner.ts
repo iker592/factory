@@ -22,12 +22,15 @@ import {
 } from './gke-boty-runner.js';
 import type { NotionTicket } from './notion-client.js';
 import {
+  REQUIRED_CI_CHECKS,
   runLocalVerification,
   type CheckGateOutcome,
   type LocalVerifyResult,
 } from './verify-gate.js';
 import type { EventSink, TranscriptStore } from './storage.js';
 import type { RunStore, RunSummaryDoc } from './storage-gcp.js';
+import { randomBytes } from 'crypto';
+import { exportVerifyCheckSpans, type VerifyCheckSpanInput } from './otel-trace.js';
 
 export const DEFAULT_TICKET_REPO = 'iker592/factory';
 const GITHUB_OWNER_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -66,6 +69,14 @@ export function ticketBranchName(ticketId: string): string {
   return `boty/ticket-${sanitizeK8sName(ticketId, 32)}`;
 }
 
+/**
+ * Generate one 32-char lowercase hex trace id per ticket run.
+ * Every pod of the ticket (builder/verifier/reviewer) shares this ONE trace.
+ */
+export function generateTraceId(): string {
+  return randomBytes(16).toString('hex');
+}
+
 export interface CreateTicketRoleRuntimesOptions {
   executionMode?: BotyExecutionMode;
   gkeConfig?: GkeBotyRunnerConfig;
@@ -74,6 +85,10 @@ export interface CreateTicketRoleRuntimesOptions {
   branch?: string;
   baseBranch?: string;
   githubSecretName?: string;
+  /** 32-char lowercase hex trace id shared by every pod of the ticket run. */
+  traceId?: string;
+  /** Run id recorded on the pod (defaults to the ticket id). */
+  runId?: string;
 }
 
 /**
@@ -110,6 +125,8 @@ export function createTicketRoleRuntimes(
             ...(options.githubSecretName !== undefined
               ? { githubSecretName: options.githubSecretName }
               : {}),
+            ...(options.traceId !== undefined ? { traceId: options.traceId } : {}),
+            ...(options.runId !== undefined ? { runId: options.runId } : {}),
           }),
         ];
       }),
@@ -159,6 +176,12 @@ export interface TicketDagDeps {
   maxRepairAttempts?: number;
   /** Injectable local CI verifier (runs the real CI commands when provided). */
   verifyLocal?: () => Promise<LocalVerifyResult>;
+  /**
+   * Optional 32-char lowercase hex trace id for this ticket run. When omitted
+   * one is generated per run and persisted on runs/{runId} so factory-ui can
+   * link straight to Cloud Trace Explorer.
+   */
+  traceId?: string;
   /**
    * When true, runLocalVerification executes the real CI commands in repoPath.
    * Local verification ONLY runs when explicitly enabled (verifyLocal provided
@@ -278,6 +301,43 @@ async function executeTicketDag(
   }).execute(dag);
 }
 
+/**
+ * Fail-safe verify/CI check span export: never throws, never slows a run.
+ * Errors are swallowed so telemetry can never fail a ticket.
+ */
+async function exportVerifyChecks(
+  traceId: string,
+  ticketId: string,
+  checks: VerifyCheckSpanInput[],
+): Promise<void> {
+  if (checks.length === 0) return;
+  try {
+    await exportVerifyCheckSpans({
+      traceId,
+      checks,
+      ticketId,
+      runId: ticketId,
+      ...(process.env['GCP_PROJECT_ID']?.trim()
+        ? { projectId: process.env['GCP_PROJECT_ID'].trim() }
+        : {}),
+    });
+  } catch {
+    // Telemetry is best-effort: never fail or slow a ticket run.
+  }
+}
+
+/** One `boty.verify_check` span per GitHub CI check in the gate outcome. */
+function ciGateChecks(gate: CheckGateOutcome): VerifyCheckSpanInput[] {
+  if (gate.passed) {
+    return REQUIRED_CI_CHECKS.map(name => ({ name, conclusion: 'success' }));
+  }
+  const failed = new Set([...gate.missingChecks, ...gate.notPassedChecks]);
+  return REQUIRED_CI_CHECKS.map(name => ({
+    name,
+    conclusion: failed.has(name) ? 'failure' : 'success',
+  }));
+}
+
 export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promise<TicketRunResult> {
   const decision = await deps.guard.admit(ticketId, deps.nextCall);
   if (!decision.allowed) {
@@ -292,6 +352,9 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
   }
 
   const repo = deps.repo ?? resolveRunRepo(deps.repoPath);
+  // One trace id per ticket run: persisted on runs/{runId} so factory-ui can
+  // link straight to Cloud Trace Explorer, and shared by every GKE pod.
+  const traceId = deps.traceId?.trim() || generateTraceId();
   if (deps.runStore) {
     const summary: RunSummaryDoc = {
       title: deps.title ?? ticketId,
@@ -299,6 +362,7 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
       status: 'running',
       createdAt: new Date().toISOString(),
       ticketId,
+      traceId,
     };
     await deps.runStore.upsertRun(ticketId, summary);
   }
@@ -306,6 +370,9 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
   const maxRepairAttempts = deps.maxRepairAttempts ?? 2;
   let currentDag = deps.dag;
   let gatePrUrl: string | undefined;
+  // Every local verify check span and GitHub CI check span is accumulated
+  // across the whole run and exported ONCE at the end (bounded total time).
+  const pendingChecks: VerifyCheckSpanInput[] = [];
 
   try {
   for (let repairAttempt = 0; ; repairAttempt += 1) {
@@ -330,6 +397,13 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
       : deps.verifyLocalCi === true
         ? await runLocalVerification({ repoPath: deps.repoPath })
         : null;
+    if (local !== null) {
+      pendingChecks.push(...local.results.map(result => ({
+        name: result.command,
+        conclusion: result.exitCode === 0 ? 'passed' : 'failed',
+        detail: `${result.stdout}\n${result.stderr}`,
+      })));
+    }
     if (local !== null && !local.passed) {
       if (repairAttempt >= maxRepairAttempts) {
         await finalizeRun(deps.runStore, ticketId, 'failed');
@@ -355,6 +429,7 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
         gatePrUrl = prUrl;
         deps.onPrUrl?.(prUrl);
       });
+      pendingChecks.push(...ciGateChecks(gate));
       if (!gate.passed) {
         if (gate.stoppedReason === 'ci_timeout') {
           await finalizeRun(deps.runStore, ticketId, 'failed');
@@ -387,6 +462,8 @@ export async function runTicketDag(ticketId: string, deps: TicketDagDeps): Promi
     return { started: true, ticketId, success: true, ...(gatePrUrl !== undefined ? { prUrl: gatePrUrl } : {}) };
   }
   } finally {
+    // ONE export at the end of the run, on both pass and fail paths.
+    await exportVerifyChecks(traceId, ticketId, pendingChecks);
     await deps.guard.releaseCall(`admit:${ticketId}`);
   }
 }

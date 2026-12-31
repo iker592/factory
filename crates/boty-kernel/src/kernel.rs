@@ -11,6 +11,10 @@ use crate::config::{ApiMode, RunConfig};
 use crate::events::KernelEvent;
 use crate::llm::{LlmClient, LlmError};
 use crate::pricing::calculate_cost_usd;
+use crate::telemetry::{
+    env_or, model_call_attributes, record_model_call_error, resolve_head_sha, resolve_trace_id,
+    tool_call_attributes, RunTrace, Telemetry,
+};
 use crate::transcript::{Message, SyncOutcome, TranscriptError, TranscriptStore};
 
 pub const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("../prompts/system.md");
@@ -32,6 +36,8 @@ pub struct RunMeta {
     pub elapsed_s: f64,
     pub status: String,
     pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +90,7 @@ pub fn format_meter_line(m: &MeterSnapshot) -> String {
 
 pub struct Kernel {
     llm: LlmClient,
+    telemetry: Option<Telemetry>,
 }
 
 impl Default for Kernel {
@@ -96,7 +103,16 @@ impl Kernel {
     pub fn new() -> Self {
         Self {
             llm: LlmClient::new(),
+            telemetry: None,
         }
+    }
+
+    /// Use a pre-built telemetry handle instead of resolving one from the
+    /// environment (used by the CLI so the `tracing` bridge and the kernel
+    /// share a single exporter).
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = Some(telemetry);
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -113,8 +129,68 @@ impl Kernel {
     where
         E: Fn(KernelEvent) + Send + Sync + 'static,
     {
-        let on_event = Arc::new(on_event);
         let session_id = session_id.into();
+        let telemetry = match &self.telemetry {
+            Some(t) => t.clone(),
+            None => Telemetry::from_env().await,
+        };
+        let head_sha = resolve_head_sha(workdir);
+        let mut trace = RunTrace::start(
+            telemetry.clone(),
+            resolve_trace_id(),
+            vec![
+                opentelemetry::KeyValue::new("ticket.id", env_or("BOTY_TICKET_ID", &session_id)),
+                opentelemetry::KeyValue::new("run.id", env_or("BOTY_RUN_ID", &session_id)),
+                opentelemetry::KeyValue::new("git.head_sha", head_sha.clone()),
+            ],
+        );
+        let trace_id_hex = trace.trace_id_hex();
+
+        let result = self
+            .run_task_inner(
+                session_id,
+                session_dir,
+                workdir,
+                config,
+                user_task,
+                cancel,
+                on_event,
+                &trace,
+                &trace_id_hex,
+            )
+            .await;
+
+        let final_status = match &result {
+            Ok(out) => out.meta.status.clone(),
+            Err(_) => "error".to_string(),
+        };
+        // Re-read the head sha at finish: the run may have committed.
+        trace.set_attribute(opentelemetry::KeyValue::new(
+            "git.head_sha",
+            resolve_head_sha(workdir),
+        ));
+        trace.end(&final_status);
+        telemetry.shutdown().await;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_task_inner<E>(
+        &self,
+        session_id: String,
+        session_dir: &Path,
+        workdir: &Path,
+        config: &RunConfig,
+        user_task: &str,
+        cancel: CancellationToken,
+        on_event: E,
+        trace: &RunTrace,
+        trace_id_hex: &str,
+    ) -> Result<RunOutput, KernelError>
+    where
+        E: Fn(KernelEvent) + Send + Sync + 'static,
+    {
+        let on_event = Arc::new(on_event);
         let started = Instant::now();
 
         let state_dir = session_dir.join(".state");
@@ -140,6 +216,7 @@ impl Kernel {
         let mut meta = load_or_init_meta(&meta_path, &session_id, config);
         meta.status = "running".to_string();
         meta.stop_reason = None;
+        meta.trace_id = Some(trace_id_hex.to_string());
         write_meta(&meta_path, &meta)?;
 
         let mut last_assistant_text = String::new();
@@ -187,6 +264,9 @@ impl Kernel {
             }
 
             let turn = meta.turns + 1;
+            // The turn span starts BEFORE any work in this turn so its duration
+            // is real, and is ended explicitly at the end of the turn.
+            let mut turn_span = trace.turn_span(turn);
 
             let edited_info = match store.sync_before_llm_call(&mut messages)? {
                 SyncOutcome::Unchanged => None,
@@ -226,6 +306,11 @@ impl Kernel {
                 }
             };
 
+            let model_started = Instant::now();
+            let prompt_text = render_prompt_for_trace(&messages);
+            // Start the model_call span BEFORE the request so its duration is
+            // real (not ~0 ms) and a failed call still gets a span.
+            let mut model_span = turn_span.model_call_span(trace.telemetry().tracer());
             let resp = match self
                 .call_llm_with_stream(config, &messages, turn, cancel.clone(), &on_event)
                 .await
@@ -255,6 +340,13 @@ impl Kernel {
                     {
                         Ok(r) => r,
                         Err(LlmError::Cancelled) => {
+                            record_model_call_error(
+                                &mut model_span,
+                                &config.model,
+                                model_started.elapsed().as_millis() as u64,
+                                &prompt_text,
+                                "request cancelled",
+                            );
                             return finish_run(
                                 &meta_path,
                                 &result_path,
@@ -267,11 +359,25 @@ impl Kernel {
                             );
                         }
                         Err(err) => {
+                            record_model_call_error(
+                                &mut model_span,
+                                &config.model,
+                                model_started.elapsed().as_millis() as u64,
+                                &prompt_text,
+                                &err.to_string(),
+                            );
                             return fail_run(&meta_path, &mut meta, started, err, &on_event);
                         }
                     }
                 }
                 Err(LlmError::Cancelled) => {
+                    record_model_call_error(
+                        &mut model_span,
+                        &config.model,
+                        model_started.elapsed().as_millis() as u64,
+                        &prompt_text,
+                        "request cancelled",
+                    );
                     return finish_run(
                         &meta_path,
                         &result_path,
@@ -284,15 +390,42 @@ impl Kernel {
                     );
                 }
                 Err(err) => {
+                    record_model_call_error(
+                        &mut model_span,
+                        &config.model,
+                        model_started.elapsed().as_millis() as u64,
+                        &prompt_text,
+                        &err.to_string(),
+                    );
                     return fail_run(&meta_path, &mut meta, started, err, &on_event);
                 }
             };
+
+            let model_latency_ms = model_started.elapsed().as_millis() as u64;
+            let turn_cost_usd = calculate_cost_usd(&config.model, resp.usage, config.pricing);
+            {
+                let response_text = resp.content.clone().unwrap_or_default();
+                for kv in model_call_attributes(
+                    &config.model,
+                    resp.usage.input_tokens,
+                    resp.usage.output_tokens,
+                    resp.usage.cached_tokens,
+                    turn_cost_usd,
+                    model_latency_ms,
+                    resp.finish_reason.as_deref(),
+                    &prompt_text,
+                    &response_text,
+                ) {
+                    opentelemetry::trace::Span::set_attribute(&mut model_span, kv);
+                }
+                opentelemetry::trace::Span::end(&mut model_span);
+            }
 
             meta.turns = turn;
             meta.total_input_tokens += resp.usage.input_tokens;
             meta.total_cached_tokens += resp.usage.cached_tokens;
             meta.total_output_tokens += resp.usage.output_tokens;
-            meta.total_cost_usd += calculate_cost_usd(&config.model, resp.usage, config.pricing);
+            meta.total_cost_usd += turn_cost_usd;
             meta.elapsed_s = started.elapsed().as_secs_f64();
 
             if let Some(text) = &resp.content {
@@ -391,6 +524,10 @@ impl Kernel {
 
                 let event_cb = Arc::clone(&on_event);
                 let call_id_for_cb = tc.id.clone();
+                let command_for_span = args.command.clone();
+                // Start the tool_call span BEFORE the command runs so its
+                // duration is real (not ~0 ms).
+                let mut tool_span = turn_span.tool_call_span(trace.telemetry().tracer());
                 let bash_res = run_bash(
                     BashRequest {
                         call_id: tc.id.clone(),
@@ -413,6 +550,19 @@ impl Kernel {
                     },
                 )
                 .await?;
+
+                {
+                    for kv in tool_call_attributes(
+                        &command_for_span,
+                        bash_res.exit_code,
+                        bash_res.duration_ms,
+                        &bash_res.stdout,
+                        &bash_res.stderr,
+                    ) {
+                        opentelemetry::trace::Span::set_attribute(&mut tool_span, kv);
+                    }
+                    opentelemetry::trace::Span::end(&mut tool_span);
+                }
 
                 on_event(KernelEvent::ToolEnd {
                     turn,
@@ -497,6 +647,9 @@ impl Kernel {
                     &on_event,
                 );
             }
+
+            // End the turn span at the end of the turn (real duration).
+            turn_span.end();
         }
     }
 
@@ -523,6 +676,29 @@ impl Kernel {
     }
 }
 
+/// Flatten the conversation into a single string for the `boty.prompt`
+/// span attribute (redacted and trimmed by the telemetry layer).
+fn render_prompt_for_trace(messages: &[Message]) -> String {
+    let mut out = String::new();
+    for m in messages {
+        out.push_str(&m.role);
+        out.push_str(": ");
+        if let Some(content) = &m.content {
+            out.push_str(content);
+        }
+        if let Some(tcs) = &m.tool_calls {
+            for tc in tcs {
+                out.push_str(&format!(
+                    " [tool_call {} {}]",
+                    tc.function.name, tc.function.arguments
+                ));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn load_or_init_meta(meta_path: &Path, session_id: &str, config: &RunConfig) -> RunMeta {
     if let Ok(bytes) = std::fs::read(meta_path) {
         if let Ok(meta) = serde_json::from_slice::<RunMeta>(&bytes) {
@@ -541,6 +717,7 @@ fn load_or_init_meta(meta_path: &Path, session_id: &str, config: &RunConfig) -> 
         elapsed_s: 0.0,
         status: "running".to_string(),
         stop_reason: None,
+        trace_id: None,
     }
 }
 
@@ -575,6 +752,7 @@ where
         turns: meta.turns,
         total_cost_usd: meta.total_cost_usd,
         result_path: Some(result_path.display().to_string()),
+        trace_id: meta.trace_id.clone(),
     });
 
     Ok(RunOutput {

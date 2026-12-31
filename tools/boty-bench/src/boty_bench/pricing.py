@@ -37,6 +37,13 @@ HF_MODEL_PRICES: dict[str, ModelPrice] = {
         output_per_million=0.27,
         cached_input_per_million=0.0025,
     ),
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": ModelPrice(
+        provider="together",
+        precision="fp8",
+        input_per_million=0.075,
+        output_per_million=0.30,
+        cached_input_per_million=0.0015,
+    ),
 }
 
 DEFAULT_API_BASE = "https://router.huggingface.co/v1"

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::pricing::ModelPrice;
 
 pub const DEFAULT_BASE_URL: &str = "https://router.huggingface.co/v1";
-pub const DEFAULT_MODEL: &str = "Qwen/Qwen4-35B-A3B:primeintellect";
+pub const DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214:together";
 pub const DEFAULT_MAX_TURNS: u32 = 100;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BASH_TIMEOUT_S: u64 = 120;

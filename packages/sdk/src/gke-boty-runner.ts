@@ -8,6 +8,7 @@
 
 import { randomBytes } from 'crypto';
 import * as https from 'https';
+import { DEFAULT_TELEMETRY_ENDPOINT } from './otel-trace.js';
 import {
   RuntimeCallError,
   type CompletionRequest,
@@ -72,6 +73,10 @@ export interface GkeBotyJobRequest {
   ticketId: string;
   role: string;
   task: string;
+  /** 32-char lowercase hex trace id shared by every pod of the ticket run. */
+  traceId?: string;
+  /** Run id recorded on the pod (defaults to the ticket id). */
+  runId?: string;
   model?: string;
   baseUrl?: string;
   maxTurns?: number;
@@ -347,6 +352,24 @@ export function buildBotyJobManifest(
         },
       },
     );
+  }
+
+  // Cloud Trace propagation: every pod of a ticket shares ONE trace id.
+  // Auth uses Workload Identity (GCE metadata server) — never a key file.
+  const traceId = req.traceId?.trim();
+  const projectId = config.projectId?.trim() || process.env['GCP_PROJECT_ID']?.trim();
+  if (traceId) {
+    envVars.push(
+      { name: 'BOTY_TRACE_ID', value: traceId },
+      { name: 'BOTY_RUN_ID', value: req.runId?.trim() || req.ticketId },
+      { name: 'BOTY_TRACE_ENABLED', value: 'true' },
+      { name: 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', value: DEFAULT_TELEMETRY_ENDPOINT },
+    );
+    if (projectId) {
+      envVars.push({ name: 'GCP_PROJECT_ID', value: projectId });
+    }
+  } else if (projectId) {
+    envVars.push({ name: 'GCP_PROJECT_ID', value: projectId });
   }
 
   if (req.env) {
@@ -928,6 +951,10 @@ export interface GkeBotyRuntimeOptions {
   ticketId: string;
   role: string;
   model: string;
+  /** 32-char lowercase hex trace id shared by every pod of the ticket run. */
+  traceId?: string;
+  /** Run id recorded on the pod (defaults to the ticket id). */
+  runId?: string;
   providerSuffix?: string;
   baseUrl?: string;
   timeoutMs?: number;
@@ -953,6 +980,8 @@ export class GkeBotyRuntime implements Runtime {
   private readonly branch?: string;
   private readonly baseBranch?: string;
   private readonly githubSecretName?: string;
+  private readonly traceId?: string;
+  private readonly runId?: string;
 
   constructor(options: GkeBotyRuntimeOptions) {
     this.runner = options.runner;
@@ -968,6 +997,8 @@ export class GkeBotyRuntime implements Runtime {
     if (options.githubSecretName !== undefined) {
       this.githubSecretName = options.githubSecretName;
     }
+    if (options.traceId !== undefined) this.traceId = options.traceId;
+    if (options.runId !== undefined) this.runId = options.runId;
   }
 
   getName(): string {
@@ -997,6 +1028,8 @@ export class GkeBotyRuntime implements Runtime {
       ...(this.githubSecretName !== undefined
         ? { githubSecretName: this.githubSecretName }
         : {}),
+      ...(this.traceId !== undefined ? { traceId: this.traceId } : {}),
+      ...(this.runId !== undefined ? { runId: this.runId } : {}),
     });
 
     if (result.status !== 'succeeded') {

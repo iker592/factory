@@ -22,6 +22,7 @@ import {
   type CreateSessionResponse,
   type ProxyErrorPayload,
 } from '@/lib/boty/types';
+import { buildTraceExplorerUrl } from '@/lib/trace-url';
 import { EventDrawer } from './event-drawer';
 import { MeterBar } from './meter-bar';
 import { ToolCard } from './tool-card';
@@ -356,6 +357,16 @@ export function BotyConsole({
                         )}
                       </div>
                     </button>
+                    {session.doneInfo?.traceId && (
+                      <a
+                        href={buildTraceExplorerUrl(session.doneInfo.traceId)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-blue-800 underline hover:bg-blue-50"
+                      >
+                        View trace
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleCloseSession(sessionId)}
@@ -492,6 +503,19 @@ export function BotyConsole({
                       {activeSession.doneInfo.totalCostUsd.toFixed(4)}
                       {activeSession.doneInfo.resultPath && (
                         <> · result: <code>{activeSession.doneInfo.resultPath}</code></>
+                      )}
+                      {activeSession.doneInfo.traceId && (
+                        <>
+                          {' · '}
+                          <a
+                            href={buildTraceExplorerUrl(activeSession.doneInfo.traceId)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-medium text-blue-800 underline"
+                          >
+                            View trace
+                          </a>
+                        </>
                       )}
                     </div>
                   )}

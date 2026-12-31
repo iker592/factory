@@ -309,7 +309,7 @@ describe('productionDeps Firestore/GCS wiring', () => {
       },
     };
 
-    let capturedContext: { repo: string; branch: string; baseBranch: string } | undefined;
+    let capturedContext: { repo: string; branch: string; baseBranch: string; traceId?: string } | undefined;
     const checkedShas: string[] = [];
     const githubFetch = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -397,7 +397,10 @@ describe('productionDeps Firestore/GCS wiring', () => {
         repo: 'iker592/factory',
         branch: 'boty/ticket-notion-page-123',
         baseBranch: 'main',
+        traceId: expect.stringMatching(/^[0-9a-f]{32}$/) as string,
       });
+      // The same trace id is persisted on runs/{runId} for Trace Explorer links.
+      expect(runs.runs.get('notion-page-123')?.traceId).toBe(capturedContext?.traceId);
       // The mandatory GitHub CI gate ran against the PR head SHA.
       expect(checkedShas.length).toBeGreaterThan(0);
       expect(checkedShas.every(sha => sha === HEAD_SHA)).toBe(true);

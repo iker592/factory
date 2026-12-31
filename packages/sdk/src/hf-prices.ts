@@ -51,6 +51,13 @@ export const HF_PRICES: HfPriceConfig = {
       outputPerMillion: 0.27,
       cachedInputPerMillion: 0.0025,
     },
+    'deepseek-ai/DeepSeek-V4.1-Flash-1214': {
+      provider: 'together',
+      precision: 'fp8',
+      inputPerMillion: 0.075,
+      outputPerMillion: 0.3,
+      cachedInputPerMillion: 0.0015,
+    },
   },
 };
 

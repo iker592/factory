@@ -15,6 +15,8 @@ export interface RunSummaryDoc {
   createdAt: string;
   finishedAt?: string;
   ticketId?: string;
+  /** 32-char lowercase hex trace id shared by every pod of the ticket run. */
+  traceId?: string;
 }
 
 /**
