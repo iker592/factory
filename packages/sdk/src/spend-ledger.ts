@@ -34,6 +34,11 @@ export interface SpendTransaction {
 
 export interface SpendDb {
   transaction<T>(fn: (tx: SpendTransaction) => Promise<T>): Promise<T>;
+  /**
+   * List the call ids stored under `spend/{month}/calls`, when the backend can
+   * enumerate them. Used to reconcile reservations left `usageUnknown`.
+   */
+  listCallIds?(month: string): Promise<string[]>;
 }
 
 export function spendMonthPath(month: string): string {
@@ -63,6 +68,22 @@ export interface SettledCall {
   totalUsd: number;
   duplicate: boolean;
   costUsd: number;
+}
+
+/** A reservation left `usageUnknown` that reconcile may settle or release. */
+export interface UnknownReservation {
+  callId: string;
+  reservedUsd: number;
+  ts?: string;
+  model?: string;
+  runId?: string;
+  reason?: string;
+}
+
+export interface ReconcileResult {
+  settled: Array<{ callId: string; costUsd: number; reservedUsd: number }>;
+  released: Array<{ callId: string; reservedUsd: number }>;
+  skipped: string[];
 }
 
 function readNumber(data: Record<string, unknown> | undefined, key: string): number {
@@ -342,6 +363,163 @@ export class DocumentSpendLedger {
       });
     });
   }
+
+  /**
+   * Reconcile reservations left `usageUnknown` (e.g. a timed-out DAG node):
+   * they must never be held against the monthly cap forever.
+   *
+   * For each `state === 'reserved'` + `usageUnknown === true` call in `month`:
+   *  - when `resolveCostUsd` returns a known cost, settle the call at that cost
+   *    (`state: 'settled'`, `reconciled: true`) and adjust the month total by
+   *    `costUsd - reservedUsd`;
+   *  - otherwise, when the month is closed (`month < currentMonth`) or the call
+   *    is older than `maxAgeMs`, release the reservation (delete the call and
+   *    subtract `reservedUsd` from the month total, clamped at >= 0);
+   *  - otherwise leave it alone: the call may still be running.
+   */
+  async reconcileUnknownReservations(input: {
+    month: string;
+    /** The month that is currently open (`YYYY-MM`); anything older is closed. */
+    currentMonth: string;
+    now: Date;
+    /** Calls whose `ts` is older than this are released even in an open month. */
+    maxAgeMs?: number;
+    /** Explicit call ids to inspect; defaults to enumerating the month. */
+    callIds?: string[];
+    /** Optional usage/cost resolver (trace, ledger or pod logs). */
+    resolveCostUsd?: (
+      call: UnknownReservation,
+    ) => Promise<number | undefined> | number | undefined;
+    updatedAt: string;
+  }): Promise<ReconcileResult> {
+    const callIds = input.callIds ?? (await this.listCallIds(input.month));
+    const result: ReconcileResult = { settled: [], released: [], skipped: [] };
+    const monthClosed = input.month < input.currentMonth;
+    const nowMs = input.now.getTime();
+
+    for (const callId of callIds) {
+      const call = await this.readUnknownReservation(input.month, callId);
+      if (call === undefined) {
+        result.skipped.push(callId);
+        continue;
+      }
+      const resolved = await input.resolveCostUsd?.(call);
+      if (resolved !== undefined && Number.isFinite(resolved) && resolved >= 0) {
+        const settled = await this.settleUnknownReservation(
+          input.month,
+          callId,
+          resolved,
+          input.updatedAt,
+        );
+        if (settled) result.settled.push({ callId, costUsd: resolved, reservedUsd: call.reservedUsd });
+        else result.skipped.push(callId);
+        continue;
+      }
+      const tsMs = call.ts === undefined ? Number.NaN : Date.parse(call.ts);
+      const tooOld =
+        input.maxAgeMs !== undefined &&
+        Number.isFinite(tsMs) &&
+        nowMs - tsMs > input.maxAgeMs;
+      if (monthClosed || tooOld) {
+        const released = await this.releaseUnknownReservation(
+          input.month,
+          callId,
+          input.updatedAt,
+        );
+        if (released) result.released.push({ callId, reservedUsd: call.reservedUsd });
+        else result.skipped.push(callId);
+      } else {
+        result.skipped.push(callId);
+      }
+    }
+    return result;
+  }
+
+  /** Enumerate the call ids stored under `spend/{month}/calls`. */
+  async listCallIds(month: string): Promise<string[]> {
+    if (this.db.listCallIds === undefined) return [];
+    return this.db.listCallIds(month);
+  }
+
+  private async readUnknownReservation(
+    month: string,
+    callId: string,
+  ): Promise<UnknownReservation | undefined> {
+    return this.db.transaction(async (tx): Promise<UnknownReservation | undefined> => {
+      const snap = await tx.get(spendCallPath(month, callId));
+      const data = snap.data();
+      if (readState(data) !== 'reserved' || data?.['usageUnknown'] !== true) return undefined;
+      const ts = data['ts'];
+      const model = data['model'];
+      const runId = data['runId'];
+      const reason = data['usageUnknownReason'];
+      return {
+        callId,
+        reservedUsd: readNumber(data, 'reservedUsd'),
+        ...(typeof ts === 'string' ? { ts } : {}),
+        ...(typeof model === 'string' ? { model } : {}),
+        ...(typeof runId === 'string' ? { runId } : {}),
+        ...(typeof reason === 'string' ? { reason } : {}),
+      };
+    });
+  }
+
+  private async settleUnknownReservation(
+    month: string,
+    callId: string,
+    costUsd: number,
+    updatedAt: string,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx): Promise<boolean> => {
+      const monthPath = spendMonthPath(month);
+      const callPath = spendCallPath(month, callId);
+      const monthSnap = await tx.get(monthPath);
+      const callSnap = await tx.get(callPath);
+      const existing = callSnap.data();
+      if (readState(existing) !== 'reserved' || existing?.['usageUnknown'] !== true) return false;
+      const totalUsd = readNumber(monthSnap.data(), 'totalUsd');
+      const reservedUsd = readNumber(existing, 'reservedUsd');
+      const prior: Record<string, unknown> = { ...(existing ?? {}) };
+      delete prior['usageUnknown'];
+      delete prior['usageUnknownReason'];
+      tx.set(callPath, {
+        ...prior,
+        state: 'settled',
+        costUsd,
+        reservedUsd: costUsd,
+        reconciled: true,
+        ts: updatedAt,
+      });
+      tx.set(monthPath, {
+        totalUsd: Math.max(0, totalUsd - reservedUsd + costUsd),
+        updatedAt,
+      });
+      return true;
+    });
+  }
+
+  private async releaseUnknownReservation(
+    month: string,
+    callId: string,
+    updatedAt: string,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx): Promise<boolean> => {
+      const monthPath = spendMonthPath(month);
+      const callPath = spendCallPath(month, callId);
+      const monthSnap = await tx.get(monthPath);
+      const callSnap = await tx.get(callPath);
+      const existing = callSnap.data();
+      if (readState(existing) !== 'reserved' || existing?.['usageUnknown'] !== true) return false;
+      const totalUsd = readNumber(monthSnap.data(), 'totalUsd');
+      const reservedUsd = readNumber(existing, 'reservedUsd');
+      tx.delete(callPath);
+      tx.set(monthPath, {
+        totalUsd: Math.max(0, totalUsd - reservedUsd),
+        updatedAt,
+      });
+      return true;
+    });
+  }
 }
 
 /**
@@ -350,6 +528,16 @@ export class DocumentSpendLedger {
 export class MemorySpendDb implements SpendDb {
   readonly docs = new Map<string, Record<string, unknown>>();
   private tail: Promise<void> = Promise.resolve();
+
+  /** Enumerate the call ids stored under `spend/{month}/calls`. */
+  listCallIds(month: string): Promise<string[]> {
+    const prefix = `spend/${month}/calls/`;
+    const ids: string[] = [];
+    for (const path of this.docs.keys()) {
+      if (path.startsWith(prefix)) ids.push(path.slice(prefix.length));
+    }
+    return Promise.resolve(ids.sort());
+  }
 
   async transaction<T>(fn: (tx: SpendTransaction) => Promise<T>): Promise<T> {
     const run = this.tail.then((): Promise<T> => this.runTransaction(fn));

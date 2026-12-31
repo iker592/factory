@@ -8,12 +8,14 @@
 //! or a metadata-server timeout must never fail or hang a run.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use opentelemetry::trace::{Span, SpanKind, Status, TraceContextExt, TraceId, Tracer};
 use opentelemetry::{Array, Context, KeyValue, Value};
+use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::export::trace::{ExportResult, SpanData, SpanExporter};
 use opentelemetry_sdk::trace::{Sampler, Span as SdkSpan, TracerProvider};
@@ -31,6 +33,15 @@ pub const MAX_TOOL_TAIL_BYTES: usize = 2048;
 
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Refresh a cached metadata token this long before it actually expires.
+const TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(60);
+/// How many times a metadata token fetch is retried before giving up.
+const TOKEN_FETCH_ATTEMPTS: usize = 3;
+/// First backoff between metadata token fetch attempts (doubles each retry).
+const TOKEN_FETCH_BACKOFF: Duration = Duration::from_millis(150);
+/// Fallback lifetime when the metadata server omits `expires_in`.
+const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------------------
 // Redaction
@@ -465,6 +476,52 @@ impl<E: SpanExporter> SpanExporter for RedactingSpanExporter<E> {
     }
 }
 
+/// Wraps ANY `SpanExporter` so a failed export (HTTP 403, timeout, connection
+/// error, ...) is recorded as a structured run warning instead of vanishing
+/// into the SDK's debug log.
+#[derive(Debug)]
+pub struct WarningRecordingExporter<E: SpanExporter> {
+    inner: E,
+    warnings: WarningSink,
+}
+
+impl<E: SpanExporter> WarningRecordingExporter<E> {
+    pub fn new(inner: E, warnings: WarningSink) -> Self {
+        Self { inner, warnings }
+    }
+}
+
+impl<E: SpanExporter> SpanExporter for WarningRecordingExporter<E> {
+    fn export(&mut self, batch: Vec<SpanData>) -> BoxFuture<'static, ExportResult> {
+        let fut = self.inner.export(batch);
+        let warnings = self.warnings.clone();
+        Box::pin(async move {
+            let result = fut.await;
+            if let Err(err) = &result {
+                let text = err.to_string();
+                // The HTTP client already recorded a precise status warning;
+                // only add a generic one when it did not.
+                if !text.contains("HTTP ") {
+                    warnings.record(format!("OTLP trace export failed: {text}"));
+                }
+            }
+            result
+        })
+    }
+
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+
+    fn force_flush(&mut self) -> BoxFuture<'static, ExportResult> {
+        self.inner.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
 /// Keep at most `max_bytes` from the head of `s`, never splitting a UTF-8 char.
 pub fn trim_head_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -628,7 +685,7 @@ fn is_google_telemetry(endpoint: &str) -> bool {
 
 /// Fetch an OAuth2 access token from the GCE metadata server (Workload
 /// Identity). Never reads key files; returns `None` on any failure.
-async fn fetch_access_token() -> Option<String> {
+async fn fetch_access_token_once() -> Option<(String, Duration)> {
     let client = reqwest::Client::builder()
         .timeout(NETWORK_TIMEOUT)
         .connect_timeout(NETWORK_TIMEOUT)
@@ -645,14 +702,183 @@ async fn fetch_access_token() -> Option<String> {
             return None;
         }
         let val: serde_json::Value = resp.json().await.ok()?;
-        val.get("access_token")
+        let token = val
+            .get("access_token")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let lifetime = val
+            .get("expires_in")
+            .and_then(|v| v.as_u64())
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_TOKEN_LIFETIME);
+        Some((token, lifetime))
     };
     tokio::time::timeout(NETWORK_TIMEOUT, fut)
         .await
         .ok()
         .flatten()
+}
+
+/// Fetch a metadata token, retrying with a short exponential backoff.
+///
+/// A one-shot fetch at startup is what produced the OTLP 403s: the metadata
+/// server is briefly unavailable right after pod start, and a token that was
+/// never obtained was frozen into the exporter headers for the whole run.
+async fn fetch_access_token() -> Option<(String, Duration)> {
+    let mut backoff = TOKEN_FETCH_BACKOFF;
+    for attempt in 0..TOKEN_FETCH_ATTEMPTS {
+        if let Some(token) = fetch_access_token_once().await {
+            return Some(token);
+        }
+        if attempt + 1 < TOKEN_FETCH_ATTEMPTS {
+            tokio::time::sleep(backoff).await;
+            backoff *= 2;
+        }
+    }
+    None
+}
+
+/// A cached metadata token plus the instant it stops being usable.
+#[derive(Debug, Clone)]
+struct CachedToken {
+    value: String,
+    expires_at: Instant,
+}
+
+impl CachedToken {
+    fn is_usable(&self) -> bool {
+        Instant::now() + TOKEN_REFRESH_SKEW < self.expires_at
+    }
+}
+
+/// Shared, refreshable metadata-token cache.
+#[derive(Debug, Clone, Default)]
+struct TokenCache {
+    inner: Arc<Mutex<Option<CachedToken>>>,
+}
+
+impl TokenCache {
+    fn current(&self) -> Option<String> {
+        let guard = self.inner.lock().ok()?;
+        guard
+            .as_ref()
+            .filter(|t| t.is_usable())
+            .map(|t| t.value.clone())
+    }
+
+    fn store(&self, token: String, lifetime: Duration) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(CachedToken {
+                value: token,
+                expires_at: Instant::now() + lifetime,
+            });
+        }
+    }
+
+    /// Return a usable token, refreshing from the metadata server when the
+    /// cached one is missing or near expiry.
+    async fn get_or_refresh(&self) -> Option<String> {
+        if let Some(token) = self.current() {
+            return Some(token);
+        }
+        let (token, lifetime) = fetch_access_token().await?;
+        self.store(token.clone(), lifetime);
+        Some(token)
+    }
+}
+
+/// Structured sink for telemetry export failures (e.g. an OTLP 403).
+///
+/// Every failure is recorded once, deduplicated, and surfaced to the caller
+/// through `Telemetry::export_warnings` instead of being swallowed.
+#[derive(Debug, Clone, Default)]
+pub struct WarningSink {
+    inner: Arc<Mutex<Vec<String>>>,
+}
+
+impl WarningSink {
+    /// Record a warning, deduplicated against warnings already recorded.
+    pub fn record(&self, message: impl Into<String>) {
+        let message = message.into();
+        if let Ok(mut guard) = self.inner.lock() {
+            if !guard.iter().any(|existing| existing == &message) {
+                guard.push(message);
+            }
+        }
+    }
+
+    /// All warnings recorded so far, in the order they were first seen.
+    pub fn snapshot(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// `HttpClient` that attaches a fresh `authorization: Bearer <token>` to every
+/// OTLP request, refreshing the metadata token when it is missing or near
+/// expiry.
+///
+/// It also refuses to send a request that would be a guaranteed 403: when the
+/// endpoint is Google Telemetry and no token can be obtained, the request is
+/// dropped and a warning is recorded instead of hitting the network.
+#[derive(Debug)]
+struct TokenRefreshingHttpClient {
+    inner: reqwest::Client,
+    tokens: TokenCache,
+    warnings: WarningSink,
+    google_endpoint: bool,
+    project: Option<String>,
+}
+
+#[async_trait]
+impl HttpClient for TokenRefreshingHttpClient {
+    async fn send(&self, mut request: Request<Vec<u8>>) -> Result<Response<Bytes>, HttpError> {
+        if self.google_endpoint {
+            match self.tokens.get_or_refresh().await {
+                Some(token) => {
+                    let value = http::HeaderValue::from_str(&format!("Bearer {token}"))
+                        .map_err(|e| -> HttpError { Box::new(e) })?;
+                    request
+                        .headers_mut()
+                        .insert(http::header::AUTHORIZATION, value);
+                    if let Some(project) = &self.project {
+                        if let Ok(value) = http::HeaderValue::from_str(project) {
+                            request.headers_mut().insert(
+                                http::HeaderName::from_static("x-goog-user-project"),
+                                value,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    // Never send `x-goog-user-project` without a valid bearer
+                    // token: that request is a guaranteed 403.
+                    let message = "OTLP export skipped: no GCE metadata access token available \
+                         (would be rejected with HTTP 403)"
+                        .to_string();
+                    self.warnings.record(message.clone());
+                    return Err(Box::new(std::io::Error::other(message)));
+                }
+            }
+        }
+
+        let response = self.inner.execute(request.try_into()?).await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.bytes().await?;
+        if !status.is_success() {
+            self.warnings.record(format!(
+                "OTLP trace export failed with HTTP {}",
+                status.as_u16()
+            ));
+        }
+        let mut out = Response::builder().status(status).body(body)?;
+        *out.headers_mut() = headers;
+        Ok(out)
+    }
 }
 
 fn build_resource() -> Resource {
@@ -672,6 +898,7 @@ fn build_resource() -> Resource {
 pub struct Telemetry {
     tracer: opentelemetry_sdk::trace::Tracer,
     provider: Option<TracerProvider>,
+    warnings: WarningSink,
 }
 
 impl std::fmt::Debug for Telemetry {
@@ -693,6 +920,7 @@ impl Telemetry {
         Self {
             tracer,
             provider: None,
+            warnings: WarningSink::default(),
         }
     }
 
@@ -702,11 +930,12 @@ impl Telemetry {
             return Self::noop();
         };
         match build_provider(&endpoint).await {
-            Some(provider) => {
+            Some((provider, warnings)) => {
                 let tracer = opentelemetry::trace::TracerProvider::tracer(&provider, SERVICE_NAME);
                 Self {
                     tracer,
                     provider: Some(provider),
+                    warnings,
                 }
             }
             None => Self::noop(),
@@ -724,7 +953,32 @@ impl Telemetry {
         Self {
             tracer,
             provider: Some(provider),
+            warnings: WarningSink::default(),
         }
+    }
+
+    /// Build a telemetry handle from a provider plus the warning sink its
+    /// exporter records failures into (tests).
+    pub fn from_provider_with_warnings(provider: TracerProvider, warnings: WarningSink) -> Self {
+        let tracer = opentelemetry::trace::TracerProvider::tracer(&provider, SERVICE_NAME);
+        Self {
+            tracer,
+            provider: Some(provider),
+            warnings,
+        }
+    }
+
+    /// Structured warnings recorded by the exporter (e.g. an OTLP HTTP 403).
+    ///
+    /// Never empty when an export failed: the kernel surfaces these in the
+    /// `Done` event and on stderr instead of swallowing them.
+    pub fn export_warnings(&self) -> Vec<String> {
+        self.warnings.snapshot()
+    }
+
+    /// The warning sink this handle records export failures into.
+    pub fn warning_sink(&self) -> WarningSink {
+        self.warnings.clone()
     }
 
     pub fn tracer(&self) -> &opentelemetry_sdk::trace::Tracer {
@@ -748,6 +1002,18 @@ impl Telemetry {
         }
     }
 
+    /// Flush pending spans so export failures are recorded before the run
+    /// reports its warnings. Bounded by a short timeout.
+    pub async fn flush(&self) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        let handle = tokio::task::spawn_blocking(move || {
+            let _ = provider.force_flush();
+        });
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, handle).await;
+    }
+
     /// Flush and shut down the exporter, bounded by a short timeout so a
     /// wedged collector can never hang the process.
     pub async fn shutdown(&self) {
@@ -761,39 +1027,56 @@ impl Telemetry {
     }
 }
 
-async fn build_provider(endpoint: &str) -> Option<TracerProvider> {
-    let mut headers: HashMap<String, String> = HashMap::new();
-    if is_google_telemetry(endpoint) {
-        if let Some(token) = fetch_access_token().await {
-            headers.insert("authorization".to_string(), format!("Bearer {token}"));
-        }
-        if let Some(project) = env_non_empty("GCP_PROJECT_ID") {
-            headers.insert("x-goog-user-project".to_string(), project);
+async fn build_provider(endpoint: &str) -> Option<(TracerProvider, WarningSink)> {
+    let warnings = WarningSink::default();
+    let google_endpoint = is_google_telemetry(endpoint);
+    let project = env_non_empty("GCP_PROJECT_ID");
+
+    // Warm the token cache with a retrying fetch, but never freeze the result:
+    // the HTTP client below refreshes the token on every export when it is
+    // missing or near expiry.
+    let tokens = TokenCache::default();
+    if google_endpoint {
+        if let Some((token, lifetime)) = fetch_access_token().await {
+            tokens.store(token, lifetime);
+        } else {
+            warnings.record(
+                "OTLP export disabled: no GCE metadata access token available \
+                 (requests would be rejected with HTTP 403)",
+            );
         }
     }
 
-    let http_client = reqwest::Client::builder()
+    let inner_client = reqwest::Client::builder()
         .timeout(NETWORK_TIMEOUT)
         .connect_timeout(NETWORK_TIMEOUT)
         .build()
         .ok()?;
 
-    let mut builder = opentelemetry_otlp::SpanExporter::builder()
+    let http_client = TokenRefreshingHttpClient {
+        inner: inner_client,
+        tokens,
+        warnings: warnings.clone(),
+        google_endpoint,
+        project,
+    };
+
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_http_client(http_client)
         .with_endpoint(endpoint.to_string())
-        .with_timeout(NETWORK_TIMEOUT);
-    if !headers.is_empty() {
-        builder = builder.with_headers(headers);
-    }
-    let exporter = RedactingSpanExporter::new(builder.build().ok()?);
+        .with_timeout(NETWORK_TIMEOUT)
+        .build()
+        .ok()?;
+    let exporter =
+        WarningRecordingExporter::new(RedactingSpanExporter::new(exporter), warnings.clone());
 
     let provider = TracerProvider::builder()
         .with_sampler(Sampler::AlwaysOn)
         .with_resource(build_resource())
         .with_batch_exporter(exporter, opentelemetry_sdk::runtime::Tokio)
         .build();
-    Some(provider)
+    Some((provider, warnings))
 }
 
 // ---------------------------------------------------------------------------

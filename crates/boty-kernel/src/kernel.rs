@@ -309,7 +309,9 @@ impl Kernel {
                     "cancelled",
                     &last_assistant_text,
                     &on_event,
-                );
+                    trace,
+                )
+                .await;
             }
 
             if meta.turns >= config.max_turns {
@@ -322,7 +324,9 @@ impl Kernel {
                     "max_turns",
                     &last_assistant_text,
                     &on_event,
-                );
+                    trace,
+                )
+                .await;
             }
 
             if let Some(cap) = config.max_cost_usd {
@@ -336,7 +340,9 @@ impl Kernel {
                         "max_cost_usd",
                         &last_assistant_text,
                         &on_event,
-                    );
+                        trace,
+                    )
+                    .await;
                 }
             }
 
@@ -413,7 +419,9 @@ impl Kernel {
                         "max_cost_usd",
                         &last_assistant_text,
                         &on_event,
-                    );
+                        trace,
+                    )
+                    .await;
                 }
             }
 
@@ -467,7 +475,9 @@ impl Kernel {
                                 "cancelled",
                                 &last_assistant_text,
                                 &on_event,
-                            );
+                                trace,
+                            )
+                            .await;
                         }
                         Err(err) => {
                             record_model_call_error(
@@ -477,7 +487,8 @@ impl Kernel {
                                 &prompt_text,
                                 &err.to_string(),
                             );
-                            return fail_run(&meta_path, &mut meta, started, err, &on_event);
+                            return fail_run(&meta_path, &mut meta, started, err, &on_event, trace)
+                                .await;
                         }
                     }
                 }
@@ -498,7 +509,9 @@ impl Kernel {
                         "cancelled",
                         &last_assistant_text,
                         &on_event,
-                    );
+                        trace,
+                    )
+                    .await;
                 }
                 Err(err) => {
                     record_model_call_error(
@@ -508,7 +521,7 @@ impl Kernel {
                         &prompt_text,
                         &err.to_string(),
                     );
-                    return fail_run(&meta_path, &mut meta, started, err, &on_event);
+                    return fail_run(&meta_path, &mut meta, started, err, &on_event, trace).await;
                 }
             };
 
@@ -606,7 +619,9 @@ impl Kernel {
                     "completed",
                     &last_assistant_text,
                     &on_event,
-                );
+                    trace,
+                )
+                .await;
             }
 
             // Persist transcript before running bash so commands inspecting
@@ -754,7 +769,9 @@ impl Kernel {
                     "cancelled",
                     &last_assistant_text,
                     &on_event,
-                );
+                    trace,
+                )
+                .await;
             }
 
             if let Some(cap) = config.max_cost_usd {
@@ -768,7 +785,9 @@ impl Kernel {
                         "max_cost_usd",
                         &last_assistant_text,
                         &on_event,
-                    );
+                        trace,
+                    )
+                    .await;
                 }
             }
 
@@ -782,7 +801,9 @@ impl Kernel {
                     "max_turns",
                     &last_assistant_text,
                     &on_event,
-                );
+                    trace,
+                )
+                .await;
             }
 
             // End the turn span at the end of the turn (real duration).
@@ -961,7 +982,7 @@ fn write_meta(path: &Path, meta: &RunMeta) -> Result<(), KernelError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_run<E>(
+async fn finish_run<E>(
     meta_path: &Path,
     result_path: &Path,
     meta: &mut RunMeta,
@@ -970,6 +991,7 @@ fn finish_run<E>(
     stop_reason: &str,
     final_response: &str,
     on_event: &Arc<E>,
+    trace: &RunTrace,
 ) -> Result<RunOutput, KernelError>
 where
     E: Fn(KernelEvent) + Send + Sync + 'static,
@@ -980,6 +1002,15 @@ where
     write_meta(meta_path, meta)?;
     std::fs::write(result_path, final_response)?;
 
+    // Surface telemetry export failures (e.g. an OTLP 403) as a structured
+    // run warning instead of swallowing them. Flush first so a failed export
+    // that is still queued in the batch processor is observed here.
+    trace.telemetry().flush().await;
+    let warnings = trace.telemetry().export_warnings();
+    for warning in &warnings {
+        eprintln!("boty-kernel warning: {warning}");
+    }
+
     on_event(KernelEvent::Done {
         stop_reason: stop_reason.to_string(),
         turns: meta.turns,
@@ -987,6 +1018,7 @@ where
         cache_hit_rate: meta.cache_hit_rate,
         result_path: Some(result_path.display().to_string()),
         trace_id: meta.trace_id.clone(),
+        warnings,
     });
 
     Ok(RunOutput {
@@ -996,12 +1028,13 @@ where
     })
 }
 
-fn fail_run<E>(
+async fn fail_run<E>(
     meta_path: &Path,
     meta: &mut RunMeta,
     started: Instant,
     err: LlmError,
     on_event: &Arc<E>,
+    trace: &RunTrace,
 ) -> Result<RunOutput, KernelError>
 where
     E: Fn(KernelEvent) + Send + Sync + 'static,
@@ -1013,6 +1046,10 @@ where
     on_event(KernelEvent::Error {
         message: err.to_string(),
     });
+    trace.telemetry().flush().await;
+    for warning in trace.telemetry().export_warnings() {
+        eprintln!("boty-kernel warning: {warning}");
+    }
     Err(KernelError::Llm(err))
 }
 

@@ -4,6 +4,11 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+/// The three argument shapes the edit tool accepts, spelled out in every
+/// argument error so a caller can fix the call without guessing.
+pub const VALID_ARGUMENT_SHAPES: &str = "valid shapes: replace {path, old_string, new_string}; \
+     create {path, create: true, content}; unified diff {diff}";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditError {
     PathEscape(String),
@@ -26,7 +31,9 @@ impl fmt::Display for EditError {
                     "old_string matched {count} times in {path}; it must match exactly once"
                 )
             }
-            EditError::InvalidArgs(m) => write!(f, "invalid edit arguments: {m}"),
+            EditError::InvalidArgs(m) => {
+                write!(f, "invalid edit arguments: {m} ({VALID_ARGUMENT_SHAPES})")
+            }
             EditError::Io(m) => write!(f, "I/O error: {m}"),
         }
     }
@@ -141,14 +148,15 @@ pub fn apply_edit(workdir: &Path, req: &EditRequest) -> Result<EditOutcome, Edit
         });
     }
 
-    let old = req
-        .old_string
-        .as_deref()
-        .ok_or_else(|| EditError::InvalidArgs("old_string is required".to_string()))?;
+    let old = req.old_string.as_deref().ok_or_else(|| {
+        EditError::InvalidArgs(format!(
+            "old_string is required to replace text in {display}"
+        ))
+    })?;
     if old.is_empty() {
-        return Err(EditError::InvalidArgs(
-            "old_string must not be empty".to_string(),
-        ));
+        return Err(EditError::InvalidArgs(format!(
+            "old_string must not be empty when replacing text in {display}"
+        )));
     }
     let new = req.new_string.as_deref().unwrap_or("");
     if !target.exists() {
@@ -623,6 +631,50 @@ mod tests {
             std::fs::read_to_string(dir.path().join("two.txt")).unwrap(),
             "gamma\nDELTA\n"
         );
+    }
+
+    #[test]
+    fn missing_old_string_error_spells_out_the_valid_argument_shapes() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("a.txt"), "hello world\n").unwrap();
+        let err = apply_edit(
+            dir.path(),
+            &EditRequest {
+                path: "a.txt".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, EditError::InvalidArgs(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("old_string is required"), "got {msg}");
+        // Replace shape.
+        assert!(msg.contains("{path, old_string, new_string}"), "got {msg}");
+        // Create shape.
+        assert!(msg.contains("{path, create: true, content}"), "got {msg}");
+        // Unified diff shape.
+        assert!(msg.contains("{diff}"), "got {msg}");
+    }
+
+    #[test]
+    fn empty_old_string_error_spells_out_the_valid_argument_shapes() {
+        let dir = workdir();
+        std::fs::write(dir.path().join("a.txt"), "hello world\n").unwrap();
+        let err = apply_edit(
+            dir.path(),
+            &EditRequest {
+                path: "a.txt".to_string(),
+                old_string: Some(String::new()),
+                new_string: Some("x".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("old_string must not be empty"), "got {msg}");
+        assert!(msg.contains("{path, old_string, new_string}"), "got {msg}");
+        assert!(msg.contains("{path, create: true, content}"), "got {msg}");
+        assert!(msg.contains("{diff}"), "got {msg}");
     }
 
     #[test]

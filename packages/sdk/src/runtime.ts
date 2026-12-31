@@ -128,6 +128,12 @@ export interface CompletionRequest {
   stream?: boolean;
   /** Spend-ledger call id for this call (set by DagExecutor). */
   callId?: string;
+  /**
+   * Aborted when the DAG node's budget expires. A runtime that owns remote
+   * work (e.g. a GKE Job) must stop polling, clean up and return the usage it
+   * could parse instead of leaving an orphan behind.
+   */
+  signal?: AbortSignal;
 }
 
 /**

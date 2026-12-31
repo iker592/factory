@@ -6,12 +6,15 @@ description = "Minimalist ReAct agent kernel with single bash tool, model-manage
 
 [dependencies]
 async-stream = "0.3"
+async-trait = "0.1"
 axum = { version = "0.7", features = ["ws", "tokio"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 hex = "0.4"
+http = "1"
 libc = "0.2"
 opentelemetry = "0.27"
+opentelemetry-http = "0.27"
 opentelemetry-otlp = { version = "0.27", default-features = false, features = ["trace", "http-proto", "reqwest-rustls"] }
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
 rand = "0.8"

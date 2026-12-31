@@ -10,7 +10,7 @@ import {
   HF_PRICES,
   type TokenCounts,
 } from './hf-prices.js';
-import { DocumentSpendLedger, type CallCostLabel, type CostSource } from './spend-ledger.js';
+import { DocumentSpendLedger, type CallCostLabel, type CostSource, type ReconcileResult, type UnknownReservation } from './spend-ledger.js';
 
 /** Hard ceiling for a single GKE pod's model spend. */
 export const DEFAULT_POD_MAX_COST_USD = 0.25;
@@ -380,6 +380,37 @@ export class HfSpendGuard {
     assertCallId(callId);
     const month = utcMonthId(this.now());
     await this.ledger.markUsageUnknown(month, callId, this.now().toISOString(), reason);
+  }
+
+  /**
+   * Reconcile reservations left `usageUnknown` (e.g. a timed-out DAG node) so
+   * they are never held against the monthly cap forever: settle them when a
+   * usage/cost resolver knows the real cost, otherwise release them once the
+   * month is closed or the reservation is older than `maxAgeMs`.
+   */
+  async reconcileUnknownReservations(input: {
+    /** Month to reconcile; defaults to the current month. */
+    month?: string;
+    /** Calls older than this are released even in an open month. */
+    maxAgeMs?: number;
+    /** Explicit call ids to inspect; defaults to enumerating the month. */
+    callIds?: string[];
+    /** Optional usage/cost resolver (trace, ledger or pod logs). */
+    resolveCostUsd?: (
+      call: UnknownReservation,
+    ) => Promise<number | undefined> | number | undefined;
+  } = {}): Promise<ReconcileResult> {
+    const now = this.now();
+    const month = input.month ?? utcMonthId(now);
+    return this.ledger.reconcileUnknownReservations({
+      month,
+      currentMonth: utcMonthId(now),
+      now,
+      ...(input.maxAgeMs !== undefined ? { maxAgeMs: input.maxAgeMs } : {}),
+      ...(input.callIds !== undefined ? { callIds: input.callIds } : {}),
+      ...(input.resolveCostUsd !== undefined ? { resolveCostUsd: input.resolveCostUsd } : {}),
+      updatedAt: now.toISOString(),
+    });
   }
 
   async emitRunDone(input: {

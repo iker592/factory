@@ -1170,3 +1170,106 @@ async fn edit_call_span_is_recorded_and_redacted() {
         "path attribute lost the file: {path}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. A failed OTLP export (HTTP 403) surfaces as a structured run warning
+// ---------------------------------------------------------------------------
+
+/// Mock OTLP collector that rejects every export with HTTP 403, exactly like
+/// Google Telemetry does when the bearer token is missing or stale.
+async fn spawn_otlp_403_collector() -> (String, Arc<Mutex<usize>>) {
+    let hits = Arc::new(Mutex::new(0usize));
+    let counter = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/v1/traces",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                *counter.lock().unwrap() += 1;
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    "PERMISSION_DENIED: no valid bearer token",
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock otlp collector");
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/v1/traces"), hits)
+}
+
+#[tokio::test]
+async fn otlp_403_export_failure_surfaces_as_a_run_warning() {
+    let (otlp_endpoint, hits) = spawn_otlp_403_collector().await;
+    let base_url = spawn_mock_llm(vec![text_chunks("all done")]).await;
+
+    let telemetry = Telemetry::with_endpoint(Some(otlp_endpoint)).await;
+    assert!(
+        telemetry.is_exporting(),
+        "an explicit OTLP endpoint must produce an exporting telemetry handle"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let session_dir = tmp.path().join("session");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let mut config = run_config(base_url);
+    config.mode = boty_kernel::config::Mode::Standard;
+
+    let events: Arc<Mutex<Vec<boty_kernel::events::KernelEvent>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+
+    Kernel::new()
+        .with_telemetry(telemetry.clone())
+        .run_task(
+            "sess-otlp-403",
+            &session_dir,
+            &workdir,
+            &config,
+            "say hello",
+            CancellationToken::new(),
+            move |ev| sink.lock().unwrap().push(ev),
+        )
+        .await
+        .expect("run should succeed even when telemetry export fails");
+
+    assert!(
+        *hits.lock().unwrap() > 0,
+        "the exporter should have attempted at least one OTLP export"
+    );
+
+    let warnings = telemetry.export_warnings();
+    assert!(
+        !warnings.is_empty(),
+        "a failed OTLP export must record a warning"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("403")),
+        "the warning must name the HTTP 403 failure, got {warnings:?}"
+    );
+
+    let done_warnings = events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|ev| match ev {
+            boty_kernel::events::KernelEvent::Done { warnings, .. } => Some(warnings.clone()),
+            _ => None,
+        })
+        .expect("a Done event must be emitted");
+    assert!(
+        !done_warnings.is_empty(),
+        "the Done event must carry the OTLP export warning"
+    );
+    assert!(
+        done_warnings.iter().any(|w| w.contains("403")),
+        "the Done event warning must name the HTTP 403 failure, got {done_warnings:?}"
+    );
+}

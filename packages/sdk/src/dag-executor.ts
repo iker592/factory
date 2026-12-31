@@ -13,7 +13,12 @@ import type { TokenCounts } from './hf-prices.js';
 import type { BoardEvent, EventSink, TranscriptStore } from './storage.js';
 
 export interface DagAgent {
-  run(task: string, fileScope: string[], inputs: string[]): Promise<{
+  run(
+    task: string,
+    fileScope: string[],
+    inputs: string[],
+    signal?: AbortSignal,
+  ): Promise<{
     success: boolean;
     output: string;
     usage?: {
@@ -57,6 +62,12 @@ interface RunControl {
   denial: Extract<SpendDecision, { allowed: false }> | null;
   seq: number;
 }
+
+/**
+ * How long DagExecutor waits for an aborted runtime to finish its own cleanup
+ * (delete the K8s Job, read partial logs) before giving up on it.
+ */
+const ABORT_CLEANUP_GRACE_MS = 30_000;
 
 export class DagExecutor {
   private config: DagExecutorConfig;
@@ -299,10 +310,21 @@ export class DagExecutor {
       const timer = this.timeout(node.budget.timeoutMs);
       try {
         const inputData = this.collectInputs(node, executions);
-        const result = await Promise.race([
-          agent.run(node.task, node.fileScope, inputData),
-          timer.promise,
-        ]);
+        const agentPromise = agent.run(node.task, node.fileScope, inputData, timer.signal);
+        let result: Awaited<ReturnType<DagAgent['run']>>;
+        try {
+          result = await Promise.race([agentPromise, timer.promise]);
+        } catch (raceError) {
+          // The node budget expired: the signal is already aborted, so wait for
+          // the runtime to finish its own cleanup (delete the K8s Job, read
+          // partial logs) instead of leaving an orphan poll loop behind. A
+          // runtime that reports real usage on abort wins over the bare timeout.
+          const settled = await this.awaitAbortCleanup(agentPromise);
+          if (settled instanceof RuntimeCallError && (settled.usage !== undefined || settled.usageUnknown)) {
+            throw settled;
+          }
+          throw raceError;
+        }
 
         if (spend) {
           const usage = result.usage;
@@ -444,7 +466,12 @@ export class DagExecutor {
 
   private createAgent(runtime: Runtime, _node: DagNode, callId: string): DagAgent {
     return {
-      run: async (task: string, fileScope: string[], inputs: string[]): Promise<{
+      run: async (
+        task: string,
+        fileScope: string[],
+        inputs: string[],
+        signal?: AbortSignal,
+      ): Promise<{
         success: boolean;
         output: string;
         usage: {
@@ -465,6 +492,7 @@ export class DagExecutor {
             { role: 'user' as const, content: userContent },
           ],
           ...(callId.length > 0 ? { callId } : {}),
+          ...(signal !== undefined ? { signal } : {}),
         };
         
         const response = await runtime.complete(request);
@@ -491,14 +519,51 @@ export class DagExecutor {
   }
 
   /**
+   * Wait for an aborted agent call to finish its own cleanup (delete the K8s
+   * Job, read partial logs, settle usage). Bounded so a runtime that ignores
+   * the signal can never hang the DAG; returns the error it settled with, or
+   * `undefined` when it resolved or did not settle in time.
+   */
+  private async awaitAbortCleanup(
+    agentPromise: Promise<{ success: boolean; output: string }>,
+  ): Promise<unknown> {
+    let handle: ReturnType<typeof setTimeout> | undefined;
+    const grace = new Promise<undefined>((resolve) => {
+      handle = setTimeout(() => resolve(undefined), ABORT_CLEANUP_GRACE_MS);
+      handle.unref();
+    });
+    try {
+      return await Promise.race([
+        agentPromise.then(
+          () => undefined,
+          (err: unknown) => err,
+        ),
+        grace,
+      ]);
+    } finally {
+      if (handle !== undefined) clearTimeout(handle);
+    }
+  }
+
+  /**
    * Race helper that clears its timer when the agent settles, so a 300s
    * timeout does not keep the process alive after the node finishes.
+   *
+   * The returned `signal` is aborted when the timeout fires, so a runtime that
+   * owns remote work (a GKE Job) can stop polling, clean up and settle usage
+   * instead of leaving an orphan poll loop holding the process open.
    */
-  private timeout(ms: number): { promise: Promise<never>; clear: () => void } {
+  private timeout(ms: number): { promise: Promise<never>; clear: () => void; signal: AbortSignal } {
     let handle: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
     const promise = new Promise<never>((_, reject) => {
       handle = setTimeout(
-        () => reject(new RuntimeCallError('Timeout', { usageUnknown: true, usageUnknownReason: 'node_timeout' })),
+        () => {
+          controller.abort(
+            new RuntimeCallError('Timeout', { usageUnknown: true, usageUnknownReason: 'node_timeout' }),
+          );
+          reject(new RuntimeCallError('Timeout', { usageUnknown: true, usageUnknownReason: 'node_timeout' }));
+        },
         ms,
       );
       // Do not keep the event loop alive solely for this timer.
@@ -506,6 +571,7 @@ export class DagExecutor {
     });
     return {
       promise,
+      signal: controller.signal,
       clear: (): void => {
         if (handle !== undefined) clearTimeout(handle);
       },

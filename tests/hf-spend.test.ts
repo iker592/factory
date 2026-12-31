@@ -389,4 +389,96 @@ describe('HF monthly spend guard', () => {
       await fs.rm(testDir, { recursive: true, force: true });
     }
   });
+
+  describe('reconcileUnknownReservations', () => {
+    it('settles a timed-out usageUnknown reservation when usage is provided', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'timed-out', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('timed-out', 'node_timeout');
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+
+      const result = await guard.reconcileUnknownReservations({
+        resolveCostUsd: (call) => (call.callId === 'timed-out' ? 0.04 : undefined),
+      });
+
+      expect(result.settled).toEqual([{ callId: 'timed-out', costUsd: 0.04, reservedUsd: 0.25 }]);
+      expect(result.released).toEqual([]);
+      const call = db.docs.get(spendCallPath('2026-12', 'timed-out'));
+      expect(call?.['state']).toBe('settled');
+      expect(call?.['costUsd']).toBeCloseTo(0.04, 8);
+      expect(call?.['reconciled']).toBe(true);
+      expect(call?.['usageUnknown']).toBeUndefined();
+      // The month total moves by costUsd - reservedUsd, not by the full hold.
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.04, 8);
+    });
+
+    it('releases a usageUnknown reservation at month close when no usage is available', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'timed-out', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('timed-out', 'node_timeout');
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+
+      // January is a later month, so 2026-12 is closed.
+      const january = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2027-01-02T00:00:00.000Z'),
+      });
+      const result = await january.reconcileUnknownReservations({ month: '2026-12' });
+
+      expect(result.released).toEqual([{ callId: 'timed-out', reservedUsd: 0.25 }]);
+      expect(result.settled).toEqual([]);
+      expect(db.docs.get(spendCallPath('2026-12', 'timed-out'))).toBeUndefined();
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0, 8);
+    });
+
+    it('releases a usageUnknown reservation older than maxAgeMs in an open month', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'stale', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('stale', 'node_timeout');
+
+      // Same month, but the reservation is 2 hours old and maxAgeMs is 1 hour.
+      const later = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2026-12-10T14:00:00.000Z'),
+      });
+      const result = await later.reconcileUnknownReservations({ maxAgeMs: 60 * 60 * 1000 });
+
+      expect(result.released).toEqual([{ callId: 'stale', reservedUsd: 0.25 }]);
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0, 8);
+    });
+
+    it('keeps a fresh usageUnknown reservation in an open month', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'fresh', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('fresh', 'node_timeout');
+
+      const result = await guard.reconcileUnknownReservations({ maxAgeMs: 60 * 60 * 1000 });
+
+      expect(result.released).toEqual([]);
+      expect(result.settled).toEqual([]);
+      expect(result.skipped).toEqual(['fresh']);
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+    });
+
+    it('clamps the month total at zero when releasing an over-held reservation', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'held', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('held', 'node_timeout');
+      // Simulate a month total that is already below the reservation.
+      db.docs.set(spendMonthPath('2026-12'), { totalUsd: 0.1, updatedAt: '2026-12-10T12:00:00.000Z' });
+
+      const january = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2027-01-02T00:00:00.000Z'),
+      });
+      await january.reconcileUnknownReservations({ month: '2026-12' });
+
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBe(0);
+    });
+  });
 });

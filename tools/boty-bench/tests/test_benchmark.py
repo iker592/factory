@@ -9,11 +9,30 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from boty_bench.cli import main as cli_main
 from boty_bench.mock_server import MockOpenAIServer, MockTurnResponse
 from boty_bench.report import build_json_report, build_markdown_report, write_reports
 from boty_bench.runners import BenchConfig, resolve_boty_bin, run_benchmark
 from boty_bench.tasks import BenchTask
+
+# Env vars that would make a `boty-kernel` subprocess spawned by these tests
+# export synthetic spans into the live run trace of the pod running pytest.
+TRACE_ENV_VARS = (
+    "BOTY_TRACE_ID",
+    "BOTY_RUN_ID",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_trace_export(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never let a test subprocess inherit the pod's live trace configuration."""
+    for name in TRACE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BOTY_TRACE_ENABLED", "false")
 
 
 def _make_synthetic_task(root: Path, task_id: str, marker: str) -> BenchTask:

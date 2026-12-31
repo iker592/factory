@@ -48,7 +48,7 @@ HF_MODEL_PRICES: dict[str, ModelPrice] = {
 
 DEFAULT_API_BASE = "https://router.huggingface.co/v1"
 DEFAULT_API_KEY_ENV = "HF_TOKEN"
-DEFAULT_MODEL = "Qwen/Qwen4-35B-A3B:primeintellect"
+DEFAULT_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214:together"
 DEFAULT_MAX_TOTAL_USD = 5.0
 
 

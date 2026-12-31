@@ -111,6 +111,12 @@ export interface GkeBotyJobRequest {
   baseBranch?: string;
   githubSecretName?: string;
   env?: Record<string, string>;
+  /**
+   * Aborted when the caller's node budget expires. The poll loop stops
+   * immediately, partial pod logs are read, usage is parsed and the K8s Job is
+   * deleted, so no orphan poll loop or Job is left behind.
+   */
+  signal?: AbortSignal;
 }
 
 export interface GkeBotyJobUsage {
@@ -147,6 +153,8 @@ export interface GkeBotyJobResult {
   hfCostUsd?: number;
   /** Per-call cost source labels, in the order the pod reported them. */
   callCosts?: PodCallCost[];
+  /** Structured warnings the kernel surfaced (e.g. failed OTLP export). */
+  warnings?: string[];
   error?: string;
 }
 
@@ -258,6 +266,8 @@ export interface ParsedBotyLogs {
   hfCostUsd?: number;
   /** Per-call cost source labels, in the order the pod reported them. */
   callCosts?: PodCallCost[];
+  /** Structured warnings the kernel surfaced (e.g. failed OTLP export). */
+  warnings?: string[];
   error?: string;
 }
 
@@ -456,7 +466,11 @@ export function buildBotyJobManifest(
         'set -euo pipefail',
         'printf "%s" "$BOTY_TASK" > /sessions/task.md',
         'ASKPASS_SCRIPT=""',
-        'cleanup() { [ -n "$ASKPASS_SCRIPT" ] && rm -f "$ASKPASS_SCRIPT" || true; }',
+        'cleanup() {',
+        '  [ -n "$ASKPASS_SCRIPT" ] && rm -f "$ASKPASS_SCRIPT" || true',
+        '  # Kill any stray background child so nothing can hold the pod open.',
+        '  kill $(jobs -p) 2>/dev/null || true',
+        '}',
         'trap cleanup EXIT',
         'if [ -n "${GITHUB_TOKEN:-}" ]; then',
         '  ASKPASS_SCRIPT="$(mktemp /tmp/git-askpass.XXXXXX)"',
@@ -490,6 +504,9 @@ export function buildBotyJobManifest(
         'if [ "$(git rev-list --count "origin/${BOTY_BASE_BRANCH}..HEAD")" -gt 0 ]; then',
         '  git push -u origin "$BOTY_BRANCH"',
         'fi',
+        '# Exit explicitly after pushing: a stray child process must never hold',
+        '# the pod open once the work is done.',
+        'exit 0',
       ].join('\n')
     : 'printf "%s" "$BOTY_TASK" > /sessions/task.md && exec boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md';
 
@@ -577,6 +594,7 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
   let prevOutputTokens = 0;
   let prevCachedTokens = 0;
   const callCosts: PodCallCost[] = [];
+  const warnings: string[] = [];
   let error: string | undefined;
 
   for (const rawLine of logs.split('\n')) {
@@ -644,6 +662,12 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
       if (typeof parsed['stop_reason'] === 'string') stopReason = parsed['stop_reason'];
       if (typeof parsed['turns'] === 'number') turns = parsed['turns'];
       if (typeof parsed['total_cost_usd'] === 'number') totalCostUsd = parsed['total_cost_usd'];
+      const doneWarnings = parsed['warnings'];
+      if (Array.isArray(doneWarnings)) {
+        for (const warning of doneWarnings) {
+          if (typeof warning === 'string' && warning.length > 0) warnings.push(warning);
+        }
+      }
     } else if (type === 'error' && typeof parsed['message'] === 'string') {
       error = parsed['message'];
     }
@@ -670,6 +694,7 @@ export function parseBotyKernelLogs(logs: string): ParsedBotyLogs {
       ? { hfCostUsd }
       : {}),
     ...(callCosts.length > 0 ? { callCosts } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...(error !== undefined ? { error } : {}),
   };
 }
@@ -1000,6 +1025,27 @@ export class GkeBotyRunner {
   }
 
   /**
+   * Sleep for `ms`, returning `false` immediately when `signal` aborts so the
+   * poll loop never leaves a timer open after a timeout.
+   */
+  private sleepOrAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted === true) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let handle: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = (): void => {
+        if (handle !== undefined) clearTimeout(handle);
+        resolve(false);
+      };
+      handle = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve(true);
+      }, ms);
+      handle.unref();
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  /**
    * After an ambiguous create error, make sure the Job is gone: delete it by
    * name, and if the delete itself fails, confirm via GET that it does not
    * exist (404). Never throws — the caller keeps the reservation either way.
@@ -1048,12 +1094,18 @@ export class GkeBotyRunner {
 
     const timeoutMs = req.timeoutMs ?? this.config.defaultTimeoutMs;
     const deadline = Date.now() + timeoutMs;
+    const signal = req.signal;
 
     let finalState: 'succeeded' | 'failed' | 'timed_out' = 'timed_out';
     let failureReason: string | undefined;
+    let aborted = false;
 
     try {
       while (Date.now() < deadline) {
+        if (signal?.aborted === true) {
+          aborted = true;
+          break;
+        }
         const job = await this.getJob(jobName);
         const classification = classifyJobStatus(job);
         if (classification.state === 'succeeded') {
@@ -1067,9 +1119,14 @@ export class GkeBotyRunner {
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await new Promise<void>(resolve => {
-          setTimeout(resolve, Math.min(this.config.pollIntervalMs, remaining));
-        });
+        const slept = await this.sleepOrAbort(
+          Math.min(this.config.pollIntervalMs, remaining),
+          signal,
+        );
+        if (!slept) {
+          aborted = true;
+          break;
+        }
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1084,6 +1141,8 @@ export class GkeBotyRunner {
     }
 
     if (finalState === 'timed_out') {
+      // Timed out or aborted: read whatever the pod logged, parse its meter
+      // usage, then delete the Job so nothing is left running or polling.
       let logs = '';
       let parsed: ParsedBotyLogs = {
         output: '',
@@ -1097,6 +1156,9 @@ export class GkeBotyRunner {
       } finally {
         await this.deleteJob(jobName).catch(() => undefined);
       }
+      const reason = aborted
+        ? `GKE Job '${jobName}' was aborted after ${timeoutMs}ms and was cleaned up`
+        : `GKE Job '${jobName}' timed out after ${timeoutMs}ms and was cleaned up`;
       return {
         jobName,
         namespace: this.config.namespace,
@@ -1110,7 +1172,8 @@ export class GkeBotyRunner {
         ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
         ...(parsed.hfCostUsd !== undefined ? { hfCostUsd: parsed.hfCostUsd } : {}),
         ...(parsed.callCosts !== undefined ? { callCosts: parsed.callCosts } : {}),
-        error: `GKE Job '${jobName}' timed out after ${timeoutMs}ms and was cleaned up`,
+        ...(parsed.warnings !== undefined ? { warnings: parsed.warnings } : {}),
+        error: reason,
       };
     }
 
@@ -1143,6 +1206,7 @@ export class GkeBotyRunner {
       ...(parsed.totalCostUsd !== undefined ? { totalCostUsd: parsed.totalCostUsd } : {}),
       ...(parsed.hfCostUsd !== undefined ? { hfCostUsd: parsed.hfCostUsd } : {}),
       ...(parsed.callCosts !== undefined ? { callCosts: parsed.callCosts } : {}),
+      ...(parsed.warnings !== undefined ? { warnings: parsed.warnings } : {}),
       ...(error !== undefined ? { error } : {}),
     };
   }
@@ -1266,6 +1330,7 @@ export class GkeBotyRuntime implements Runtime {
           : {}),
         ...(this.traceId !== undefined ? { traceId: this.traceId } : {}),
         ...(this.runId !== undefined ? { runId: this.runId } : {}),
+        ...(request.signal !== undefined ? { signal: request.signal } : {}),
       });
     } catch (err) {
       if (this.guard) {
@@ -1285,6 +1350,16 @@ export class GkeBotyRuntime implements Runtime {
     // Settle actual cost and release the unused reservation, on success AND failure.
     let settledCostUsd: number | undefined;
     let settledCostSource: 'hf_billed' | 'computed' | undefined;
+    if (result.warnings !== undefined && result.warnings.length > 0) {
+      // Surface kernel-side warnings (e.g. a failed OTLP export) instead of
+      // swallowing them: they are a run-level signal, not a pod failure.
+      console.error(JSON.stringify({
+        type: 'gke_pod_warnings',
+        jobName: result.jobName,
+        role: this.role,
+        warnings: result.warnings,
+      }));
+    }
     if (this.guard) {
       if (result.usageKnown) {
         // Mixed pods settle PER CALL at max(billed, computed); when the
