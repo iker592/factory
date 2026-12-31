@@ -87,6 +87,11 @@ export interface RuntimeCallErrorOptions {
   usageUnknown?: boolean;
   /** Short machine-readable reason when usageUnknown is true. */
   usageUnknownReason?: string;
+  /**
+   * The node budget (ms) that expired, when this error is a DAG node budget
+   * timeout. Runtimes report this real budget instead of their own default.
+   */
+  budgetMs?: number;
   /** Optional underlying error cause. */
   cause?: unknown;
 }
@@ -100,6 +105,7 @@ export class RuntimeCallError extends Error {
   readonly usage?: RuntimeUsage;
   readonly usageUnknown: boolean;
   readonly usageUnknownReason?: string;
+  readonly budgetMs?: number;
 
   constructor(message: string, options: RuntimeCallErrorOptions = {}) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -109,6 +115,7 @@ export class RuntimeCallError extends Error {
     if (options.usageUnknownReason !== undefined) {
       this.usageUnknownReason = options.usageUnknownReason;
     }
+    if (options.budgetMs !== undefined) this.budgetMs = options.budgetMs;
   }
 }
 
@@ -128,6 +135,12 @@ export interface CompletionRequest {
   stream?: boolean;
   /** Spend-ledger call id for this call (set by DagExecutor). */
   callId?: string;
+  /**
+   * Aborted when the DAG node's budget expires. A runtime that owns remote
+   * work (e.g. a GKE Job) must stop polling, clean up and return the usage it
+   * could parse instead of leaving an orphan behind.
+   */
+  signal?: AbortSignal;
 }
 
 /**

@@ -17,6 +17,7 @@ import {
   ticketBranchName,
 } from '../packages/sdk/src/ticket-runner.js';
 import { DagValidator } from '../packages/sdk/src/dag-validator.js';
+import { DagExecutor } from '../packages/sdk/src/dag-executor.js';
 import { HfSpendGuard } from '../packages/sdk/src/hf-spend.js';
 import { DocumentSpendLedger, MemorySpendDb } from '../packages/sdk/src/spend-ledger.js';
 import { HF_PRICES } from '../packages/sdk/src/hf-prices.js';
@@ -176,6 +177,12 @@ describe('GKE boty job manifest & log parsing', () => {
     expect(script).toContain('boty-kernel run --session /sessions/run --workdir /workspace --config "$BOTY_CONFIG" --task /sessions/task.md');
     expect(script).toContain('git commit -m "boty: ${BOTY_TICKET_ID} (${BOTY_ROLE})"');
     expect(script).toContain('git push -u origin "$BOTY_BRANCH"');
+    // The container script must exit cleanly right after the push: a stray
+    // child process holding stdout open would keep the pod alive forever.
+    expect(script.trimEnd().endsWith('exit 0')).toBe(true);
+    expect(script.indexOf('git push -u origin "$BOTY_BRANCH"')).toBeLessThan(
+      script.lastIndexOf('exit 0'),
+    );
   });
 
   it('respects custom baseBranch and githubSecretName in buildBotyJobManifest', () => {
@@ -499,6 +506,339 @@ describe('GkeBotyRunner Kubernetes API lifecycle', () => {
     expect(result.error).toContain('timed out');
     expect(deletedUrls).toHaveLength(1);
     expect(deletedUrls[0]).toContain('propagationPolicy=Background');
+  });
+
+  it('aborts a hanging builder via its signal, deletes the Job, and leaves no dangling timers', async () => {
+    const deletedUrls: string[] = [];
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        // The builder hangs forever: the Job never leaves the active state.
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }));
+      }
+      if (method === 'DELETE' && url.includes('/jobs/')) {
+        deletedUrls.push(url);
+        return Promise.resolve(jsonResponse({ status: 'Success' }));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+
+    const controller = new AbortController();
+    const pending = runner.runJob({
+      ticketId: 'hang-1',
+      role: 'builder',
+      task: 'Hang forever',
+      maxCostUsd: 0.25,
+      timeoutMs: 60_000,
+      signal: controller.signal,
+    });
+    // Abort while the poll loop is sleeping between polls.
+    setTimeout(() => controller.abort(), 20);
+
+    const result = await pending;
+
+    expect(result.status).toBe('timed_out');
+    expect(result.error).toContain('aborted');
+    expect(deletedUrls).toHaveLength(1);
+    expect(deletedUrls[0]).toContain('propagationPolicy=Background');
+    // No dangling poll timer: the abort cleared the sleep handle, so the
+    // process has nothing left scheduled for this Job.
+    const activeTimers = process
+      .getActiveResourcesInfo()
+      .filter((name) => name === 'Timeout').length;
+    expect(activeTimers).toBeLessThanOrEqual(1);
+  });
+
+  it('does NOT settle partial usage when DELETE fails and the Job is still alive', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => new Date('2026-12-10T12:00:00.000Z'),
+    });
+    const podLogs = JSON.stringify({
+      type: 'meter',
+      turn: 1,
+      input_tokens: 25_000,
+      cached_tokens: 0,
+      output_tokens: 900,
+    });
+
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        // The Job is still alive: GET never returns 404.
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }));
+      }
+      if (method === 'GET' && url.includes('/pods?labelSelector=')) {
+        return Promise.resolve(jsonResponse({ items: [{ metadata: { name: 'pod-alive' } }] }));
+      }
+      if (method === 'GET' && url.includes('/pods/pod-alive/log')) {
+        return Promise.resolve(textResponse(podLogs));
+      }
+      if (method === 'DELETE' && url.includes('/jobs/')) {
+        return Promise.resolve(textResponse('internal error', 500));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      logReadTimeoutMs: 200,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'delete-fails',
+      role: 'builder',
+      model: 'Qwen/Qwen4-35B-A3B',
+      timeoutMs: 30,
+      guard,
+    });
+
+    const error = await runtime
+      .complete({ messages: [{ role: 'user', content: 'do work' }], callId: 'call-delete-fails' })
+      .then(() => undefined, (err: unknown) => err);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    // The error must NOT claim the Job was cleaned up when it was not.
+    expect(message).not.toContain('was cleaned up');
+    expect(message).toContain('could NOT be confirmed gone');
+
+    // Partial usage was NOT settled: the full $0.25 reservation stays counted.
+    const month = db.docs.get('spend/2026-12');
+    expect(month?.['totalUsd']).toBeCloseTo(0.25, 8);
+    const call = db.docs.get('spend/2026-12/calls/call-delete-fails');
+    expect(call).toMatchObject({ state: 'reserved', usageUnknown: true, reservedUsd: 0.25 });
+    expect(call?.['usageUnknownReason']).toBe('k8s_delete_failed');
+  });
+
+  it('settles partial usage when DELETE fails but a follow-up GET confirms the Job is gone (404)', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => new Date('2026-12-10T12:00:00.000Z'),
+    });
+    const podLogs = JSON.stringify({
+      type: 'meter',
+      turn: 1,
+      input_tokens: 25_000,
+      cached_tokens: 0,
+      output_tokens: 900,
+    });
+    let deleteAttempted = false;
+
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        if (deleteAttempted) return Promise.resolve(textResponse('not found', 404));
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }));
+      }
+      if (method === 'GET' && url.includes('/pods?labelSelector=')) {
+        return Promise.resolve(jsonResponse({ items: [{ metadata: { name: 'pod-gone' } }] }));
+      }
+      if (method === 'GET' && url.includes('/pods/pod-gone/log')) {
+        return Promise.resolve(textResponse(podLogs));
+      }
+      if (method === 'DELETE' && url.includes('/jobs/')) {
+        deleteAttempted = true;
+        return Promise.resolve(textResponse('internal error', 500));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      logReadTimeoutMs: 200,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'delete-500-gone',
+      role: 'builder',
+      model: 'Qwen/Qwen4-35B-A3B',
+      timeoutMs: 30,
+      guard,
+    });
+
+    const error = await runtime
+      .complete({ messages: [{ role: 'user', content: 'do work' }], callId: 'call-gone' })
+      .then(() => undefined, (err: unknown) => err);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('was cleaned up');
+
+    // Confirmed gone: partial usage IS settled, so the hold drops to the real cost.
+    const call = db.docs.get('spend/2026-12/calls/call-gone');
+    expect(call?.['state']).toBe('reserved');
+    expect(call?.['usageUnknown']).toBeUndefined();
+    expect(call?.['costUsd']).toBeGreaterThan(0);
+    expect(call?.['costUsd']).toBeLessThan(0.25);
+    expect(db.docs.get('spend/2026-12')?.['totalUsd']).toBeCloseTo(
+      call?.['costUsd'] as number,
+      8,
+    );
+  });
+
+  it('reports the real DAG node budget (ms) in the abort error, not the runner default', async () => {
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }));
+      }
+      if (method === 'DELETE' && url.includes('/jobs/')) {
+        return Promise.resolve(jsonResponse({ status: 'Success' }));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      // The runner's own default is 30 minutes; the node budget is 40ms.
+      defaultTimeoutMs: 1_800_000,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+    const runtime = new GkeBotyRuntime({
+      runner,
+      ticketId: 'budget-ms',
+      role: 'builder',
+      model: 'Qwen/Qwen4-35B-A3B',
+    });
+
+    const testDir = join(tmpdir(), `gke-budget-${randomBytes(4).toString('hex')}`);
+    await fs.mkdir(testDir, { recursive: true });
+    try {
+      const result = await new DagExecutor({
+        repoPath: testDir,
+        boardPath: join(testDir, 'board.jsonl'),
+        roleRuntimes: new Map([['builder', runtime]]),
+      }).execute({
+        nodes: [
+          {
+            id: 'builder',
+            role: 'builder',
+            task: 'Hang forever',
+            fileScope: ['a.ts'],
+            inputs: [],
+            budget: { maxAttempts: 1, timeoutMs: 40 },
+          },
+        ],
+        edges: [],
+        maxParallelism: 1,
+        totalBudgetCap: 1,
+      });
+
+      const error = result.nodeExecutions.get('builder')?.error ?? '';
+      expect(error).toContain('aborted after 40ms');
+      expect(error).not.toContain('1800000ms');
+    } finally {
+      await fs.rm(testDir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses a failed OTLP export (HTTP 403) into GkeBotyJobResult.warnings', async () => {
+    const logs = [
+      JSON.stringify({ type: 'token_delta', turn: 1, delta: 'Done.' }),
+      JSON.stringify({
+        type: 'meter',
+        turn: 1,
+        context_tokens: 100,
+        input_tokens: 100,
+        cached_tokens: 0,
+        output_tokens: 10,
+        cost_usd: 0.0001,
+        elapsed_s: 1.0,
+        line: 'turn 1',
+      }),
+      JSON.stringify({
+        type: 'done',
+        stop_reason: 'completed',
+        turns: 1,
+        total_cost_usd: 0.0001,
+        result_path: '/sessions/run/result.md',
+        warnings: ['OTLP trace export failed with HTTP 403'],
+      }),
+    ].join('\n');
+
+    const fetchFn = vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+
+      if (method === 'POST' && url.endsWith('/jobs')) {
+        return Promise.resolve(jsonResponse({ status: { active: 1 } }, 201));
+      }
+      if (method === 'GET' && url.includes('/jobs/')) {
+        return Promise.resolve(jsonResponse({ status: { succeeded: 1 } }));
+      }
+      if (method === 'GET' && url.includes('/pods?labelSelector=')) {
+        return Promise.resolve(
+          jsonResponse({
+            items: [
+              {
+                metadata: { name: 'boty-pod-1' },
+                status: {
+                  containerStatuses: [
+                    { name: 'boty-kernel', state: { terminated: { exitCode: 0, reason: 'Completed' } } },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+      }
+      if (method === 'GET' && url.includes('/pods/boty-pod-1/log')) {
+        return Promise.resolve(textResponse(logs));
+      }
+      return Promise.resolve(textResponse('not found', 404));
+    });
+
+    const runner = new GkeBotyRunner({
+      clusterEndpoint: 'https://gke.test.local',
+      pollIntervalMs: 5,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      getAccessToken: (): Promise<string> => Promise.resolve('fake-token'),
+    });
+
+    const result = await runner.runJob({
+      ticketId: 'otlp-403',
+      role: 'builder',
+      task: 'Do work',
+      maxCostUsd: 0.25,
+      timeoutMs: 5_000,
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(result.warnings).toEqual(['OTLP trace export failed with HTTP 403']);
   });
 
   it('surfaces Kubernetes API errors on job creation', async () => {

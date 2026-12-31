@@ -371,12 +371,15 @@ name = "boty-kernel"
 version = "0.1.0"
 dependencies = [
  "async-stream",
+ "async-trait",
  "axum",
  "clap",
  "futures-util",
  "hex",
+ "http",
  "libc",
  "opentelemetry",
+ "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rand 0.8.8",

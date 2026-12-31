@@ -64,6 +64,9 @@ pub enum KernelEvent {
         result_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_id: Option<String>,
+        /// Structured run warnings (e.g. a failed OTLP export), never swallowed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     Error {
         message: String,

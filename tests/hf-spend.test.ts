@@ -12,7 +12,15 @@ import {
   utcMonthId,
   wouldPassCap,
 } from '../packages/sdk/src/hf-spend.js';
-import { DocumentSpendLedger, MemorySpendDb, spendCallPath, spendMonthPath } from '../packages/sdk/src/spend-ledger.js';
+import {
+  DocumentSpendLedger,
+  MIN_RECONCILE_AGE_MS,
+  MemorySpendDb,
+  spendCallPath,
+  spendMonthPath,
+  type SpendDb,
+} from '../packages/sdk/src/spend-ledger.js';
+import { createFirestoreSpendLedgerFromClient } from '../packages/sdk/src/spend-firestore.js';
 import { runGuardedTicket } from '../packages/sdk/src/ticket-runner.js';
 import type { BoardEvent, EventSink } from '../packages/sdk/src/storage.js';
 import type { CompletionRequest, CompletionResponse, Runtime, StreamEvent } from '../packages/sdk/src/runtime.js';
@@ -388,5 +396,251 @@ describe('HF monthly spend guard', () => {
     } finally {
       await fs.rm(testDir, { recursive: true, force: true });
     }
+  });
+
+  describe('FirestoreSpendDb.listCallIds', () => {
+    it('lists call ids from the spend/{month}/calls collection', async () => {
+      const listed: string[] = [];
+      const client = {
+        doc: (path: string): { path: string } => ({ path }),
+        runTransaction: async <T,>(fn: (tx: unknown) => Promise<T>): Promise<T> =>
+          fn({
+            get: (): Promise<{ exists: boolean; data: () => undefined }> =>
+              Promise.resolve({ exists: false, data: (): undefined => undefined }),
+            set: (): undefined => undefined,
+            delete: (): undefined => undefined,
+          }),
+        collection: (path: string): {
+          listDocuments: () => Promise<Array<{ path: string; id?: string }>>;
+        } => {
+          listed.push(path);
+          return {
+            listDocuments: (): Promise<Array<{ path: string; id?: string }>> =>
+              Promise.resolve([
+                { path: `spend/2026-12/calls/call-b`, id: 'call-b' },
+                { path: `spend/2026-12/calls/call-a` },
+              ]),
+          };
+        },
+      };
+      const ledger = createFirestoreSpendLedgerFromClient(client);
+      expect(await ledger.listCallIds('2026-12')).toEqual(['call-a', 'call-b']);
+      expect(listed).toEqual(['spend/2026-12/calls']);
+    });
+
+    it('falls back to collection().get() when listDocuments is unavailable', async () => {
+      const client = {
+        doc: (path: string): { path: string } => ({ path }),
+        runTransaction: async <T,>(fn: (tx: unknown) => Promise<T>): Promise<T> =>
+          fn({
+            get: (): Promise<{ exists: boolean; data: () => undefined }> =>
+              Promise.resolve({ exists: false, data: (): undefined => undefined }),
+            set: (): undefined => undefined,
+            delete: (): undefined => undefined,
+          }),
+        collection: (): {
+          get: () => Promise<{
+            docs: Array<{ id?: string; ref?: { path: string } }>;
+          }>;
+        } => ({
+          get: (): Promise<{ docs: Array<{ id?: string; ref?: { path: string } }> }> =>
+            Promise.resolve({
+              docs: [
+                { id: 'call-z', ref: { path: 'spend/2026-12/calls/call-z' } },
+                { ref: { path: 'spend/2026-12/calls/call-y' } },
+              ],
+            }),
+        }),
+      };
+      const ledger = createFirestoreSpendLedgerFromClient(client);
+      expect(await ledger.listCallIds('2026-12')).toEqual(['call-y', 'call-z']);
+    });
+  });
+
+  describe('reconcileUnknownReservations', () => {
+    const jobGone = (): boolean => true;
+    const jobAlive = (): boolean => false;
+
+    it('settles a timed-out usageUnknown reservation when usage is provided and the Job is gone', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'timed-out', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('timed-out', 'node_timeout');
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+
+      const result = await guard.reconcileUnknownReservations({
+        resolveCostUsd: (call) => (call.callId === 'timed-out' ? 0.04 : undefined),
+        isJobGone: jobGone,
+      });
+
+      expect(result.settled).toEqual([{ callId: 'timed-out', costUsd: 0.04, reservedUsd: 0.25 }]);
+      expect(result.released).toEqual([]);
+      const call = db.docs.get(spendCallPath('2026-12', 'timed-out'));
+      expect(call?.['state']).toBe('settled');
+      expect(call?.['costUsd']).toBeCloseTo(0.04, 8);
+      expect(call?.['reconciled']).toBe(true);
+      expect(call?.['usageUnknown']).toBeUndefined();
+      // The month total moves by costUsd - reservedUsd, not by the full hold.
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.04, 8);
+    });
+
+    it('does NOT settle while the Job is still alive, and DOES settle once it is gone', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'alive', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('alive', 'node_timeout');
+
+      const whileAlive = await guard.reconcileUnknownReservations({
+        resolveCostUsd: () => 0.04,
+        isJobGone: jobAlive,
+      });
+      expect(whileAlive.settled).toEqual([]);
+      expect(whileAlive.released).toEqual([]);
+      expect(whileAlive.skipped).toEqual(['alive']);
+      // The full $0.25 reservation is untouched while the pod may still spend.
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+      expect(db.docs.get(spendCallPath('2026-12', 'alive'))?.['state']).toBe('reserved');
+
+      const onceGone = await guard.reconcileUnknownReservations({
+        resolveCostUsd: () => 0.04,
+        isJobGone: jobGone,
+      });
+      expect(onceGone.settled).toEqual([{ callId: 'alive', costUsd: 0.04, reservedUsd: 0.25 }]);
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.04, 8);
+    });
+
+    it('rejects any maxAgeMs below the 20 minute minimum (including -1, 0 and 19 min)', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'x', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('x', 'node_timeout');
+
+      for (const bad of [-1, 0, 19 * 60 * 1000, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await expect(
+          guard.reconcileUnknownReservations({ maxAgeMs: bad, isJobGone: jobGone }),
+        ).rejects.toThrow(/MIN_RECONCILE_AGE_MS|maxAgeMs/);
+      }
+      // Nothing was released by the rejected calls.
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+      expect(MIN_RECONCILE_AGE_MS).toBe(20 * 60 * 1000);
+    });
+
+    it('does NOT release a fresh reservation at month close (month close alone is not a reason)', async () => {
+      const db = new MemorySpendDb();
+      // Reserved 10 minutes before the month rolls over.
+      const lateDecember = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2026-12-31T23:50:00.000Z'),
+      });
+      await lateDecember.reservePodCap({ callId: 'fresh', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await lateDecember.markCallUsageUnknown('fresh', 'node_timeout');
+
+      // January: 2026-12 is closed, but the reservation is only 15 minutes old.
+      const january = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2027-01-01T00:05:00.000Z'),
+      });
+      const result = await january.reconcileUnknownReservations({ month: '2026-12', isJobGone: jobGone });
+
+      expect(result.released).toEqual([]);
+      expect(result.settled).toEqual([]);
+      expect(result.skipped).toEqual(['fresh']);
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+    });
+
+    it('does NOT release an old reservation at month close while its Job is still alive', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'alive', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('alive', 'node_timeout');
+
+      const january = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2027-01-02T00:00:00.000Z'),
+      });
+      const result = await january.reconcileUnknownReservations({ month: '2026-12', isJobGone: jobAlive });
+
+      expect(result.released).toEqual([]);
+      expect(result.skipped).toEqual(['alive']);
+      expect(db.docs.get(spendCallPath('2026-12', 'alive'))?.['state']).toBe('reserved');
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+    });
+
+    it('releases an old usageUnknown reservation once its Job is confirmed gone', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'stale', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('stale', 'node_timeout');
+
+      // Same month, but the reservation is 2 hours old and maxAgeMs is 1 hour.
+      const later = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2026-12-10T14:00:00.000Z'),
+      });
+      const result = await later.reconcileUnknownReservations({
+        maxAgeMs: 60 * 60 * 1000,
+        isJobGone: jobGone,
+      });
+
+      expect(result.released).toEqual([{ callId: 'stale', reservedUsd: 0.25 }]);
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0, 8);
+    });
+
+    it('keeps a fresh usageUnknown reservation even when its Job is gone', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'fresh', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('fresh', 'node_timeout');
+
+      const result = await guard.reconcileUnknownReservations({
+        maxAgeMs: 60 * 60 * 1000,
+        isJobGone: jobGone,
+      });
+
+      expect(result.released).toEqual([]);
+      expect(result.settled).toEqual([]);
+      expect(result.skipped).toEqual(['fresh']);
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBeCloseTo(0.25, 8);
+    });
+
+    it('clamps the month total at zero when releasing an over-held reservation', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'held', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('held', 'node_timeout');
+      // Simulate a month total that is already below the reservation.
+      db.docs.set(spendMonthPath('2026-12'), { totalUsd: 0.1, updatedAt: '2026-12-10T12:00:00.000Z' });
+
+      const january = new HfSpendGuard(new DocumentSpendLedger(db), {
+        capUsd: 50,
+        now: (): Date => new Date('2027-01-02T00:00:00.000Z'),
+      });
+      await january.reconcileUnknownReservations({ month: '2026-12', isJobGone: jobGone });
+
+      expect(db.docs.get(spendMonthPath('2026-12'))?.['totalUsd']).toBe(0);
+    });
+
+    it('throws instead of returning [] when the SpendDb cannot list call ids', async () => {
+      const db = new MemorySpendDb();
+      const guard = guardFor(db, 50);
+      await guard.reservePodCap({ callId: 'hidden', runId: 'run-1', model: QWEN, podCapUsd: 0.25 });
+      await guard.markCallUsageUnknown('hidden', 'node_timeout');
+
+      // A SpendDb without listCallIds must NOT silently look like "no calls".
+      const noListDb: SpendDb = {
+        transaction: (fn) => db.transaction(fn),
+      };
+      const ledger = new DocumentSpendLedger(noListDb);
+      await expect(ledger.listCallIds('2026-12')).rejects.toThrow(/listCallIds/);
+      await expect(
+        ledger.reconcileUnknownReservations({
+          month: '2026-12',
+          currentMonth: '2026-12',
+          now: DECEMBER,
+          isJobGone: jobGone,
+          updatedAt: DECEMBER.toISOString(),
+        }),
+      ).rejects.toThrow(/listCallIds/);
+    });
   });
 });

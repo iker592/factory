@@ -10,7 +10,7 @@ import {
   HF_PRICES,
   type TokenCounts,
 } from './hf-prices.js';
-import { DocumentSpendLedger, type CallCostLabel, type CostSource } from './spend-ledger.js';
+import { DocumentSpendLedger, type CallCostLabel, type CostSource, type ReconcileResult, type UnknownReservation } from './spend-ledger.js';
 
 /** Hard ceiling for a single GKE pod's model spend. */
 export const DEFAULT_POD_MAX_COST_USD = 0.25;
@@ -26,6 +26,12 @@ export function utcMonthId(date: Date): string {
   const year = date.getUTCFullYear().toString();
   const month = (date.getUTCMonth() + 1).toString().padStart(2, '0');
   return `${year}-${month}`;
+}
+
+/** The UTC month before `date`'s month (`2027-01` -> `2026-12`). */
+export function previousUtcMonthId(date: Date): string {
+  const prev = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1));
+  return utcMonthId(prev);
 }
 
 export function readHfMonthlyCapUsd(env: NodeJS.ProcessEnv = process.env): number {
@@ -380,6 +386,49 @@ export class HfSpendGuard {
     assertCallId(callId);
     const month = utcMonthId(this.now());
     await this.ledger.markUsageUnknown(month, callId, this.now().toISOString(), reason);
+  }
+
+  /**
+   * Reconcile reservations left `usageUnknown` (e.g. a timed-out DAG node) so
+   * they are never held against the monthly cap forever: settle them when a
+   * usage/cost resolver knows the real cost, otherwise release them once the
+   * reservation is at least `maxAgeMs` old (never less than
+   * `MIN_RECONCILE_AGE_MS`, 20 minutes) AND the Job is confirmed gone.
+   *
+   * A closed month is NOT by itself a reason to release.
+   */
+  async reconcileUnknownReservations(input: {
+    /** Month to reconcile; defaults to the current month. */
+    month?: string;
+    /**
+     * Calls at least this old may be released. Defaults to
+     * `MIN_RECONCILE_AGE_MS`; anything smaller is rejected.
+     */
+    maxAgeMs?: number;
+    /** Explicit call ids to inspect; defaults to enumerating the month. */
+    callIds?: string[];
+    /** Optional usage/cost resolver (trace, ledger or pod logs). */
+    resolveCostUsd?: (
+      call: UnknownReservation,
+    ) => Promise<number | undefined> | number | undefined;
+    /**
+     * Confirms the K8s Job behind a reservation is really gone. Required:
+     * while it returns false nothing is settled or released.
+     */
+    isJobGone: (call: UnknownReservation) => Promise<boolean> | boolean;
+  }): Promise<ReconcileResult> {
+    const now = this.now();
+    const month = input.month ?? utcMonthId(now);
+    return this.ledger.reconcileUnknownReservations({
+      month,
+      currentMonth: utcMonthId(now),
+      now,
+      ...(input.maxAgeMs !== undefined ? { maxAgeMs: input.maxAgeMs } : {}),
+      ...(input.callIds !== undefined ? { callIds: input.callIds } : {}),
+      ...(input.resolveCostUsd !== undefined ? { resolveCostUsd: input.resolveCostUsd } : {}),
+      isJobGone: input.isJobGone,
+      updatedAt: now.toISOString(),
+    });
   }
 
   async emitRunDone(input: {

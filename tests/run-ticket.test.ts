@@ -7,6 +7,7 @@ import type { RunStore, RunSummaryDoc } from '../packages/sdk/src/storage-gcp.js
 import type { CompletionRequest, CompletionResponse, Runtime, StreamEvent } from '../packages/sdk/src/runtime.js';
 import {
   productionDeps,
+  reconcileSpendAtStartup,
   runTicket,
   shouldExitNonZero,
 } from '../packages/cli/src/run-ticket.js';
@@ -268,6 +269,59 @@ describe('productionDeps Firestore/GCS wiring', () => {
       expect(createGuard).toHaveBeenCalledOnce();
     } finally {
       process.env = originalEnv;
+    }
+  });
+
+  it('reconciles usageUnknown reservations for the current AND previous month at startup', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), {
+      capUsd: 50,
+      now: (): Date => new Date('2027-01-02T00:00:00.000Z'),
+    });
+    const months: string[] = [];
+    const spy = vi.spyOn(guard, 'reconcileUnknownReservations').mockImplementation((input) => {
+      months.push(input.month ?? '');
+      return Promise.resolve({ settled: [], released: [], skipped: [] });
+    });
+
+    // January 2027: the previous month is December 2026 (year rollover).
+    await reconcileSpendAtStartup(guard, new Date('2027-01-02T00:00:00.000Z'));
+    expect(months).toEqual(['2027-01', '2026-12']);
+
+    months.length = 0;
+    await reconcileSpendAtStartup(guard, new Date('2026-12-10T12:00:00.000Z'));
+    expect(months).toEqual(['2026-12', '2026-11']);
+    spy.mockRestore();
+  });
+
+  it('productionDeps reconciles both months at startup and never crashes when reconcile fails', async () => {
+    const db = new MemorySpendDb();
+    const guard = new HfSpendGuard(new DocumentSpendLedger(db), { capUsd: 50 });
+    const months: string[] = [];
+    const spy = vi.spyOn(guard, 'reconcileUnknownReservations').mockImplementation((input) => {
+      months.push(input.month ?? '');
+      return Promise.reject(new Error('firestore unavailable'));
+    });
+
+    const originalEnv = process.env;
+    process.env = { ...originalEnv, HF_API_KEY: 'k', ANTHROPIC_API_KEY: 'k', NOTION_TOKEN: '' };
+    try {
+      const deps = await productionDeps('ticket-reconcile', {
+        createRunPersistence: () => Promise.resolve({ eventSink: new MemoryEvents(), runStore: new MemoryRuns() }),
+        createTranscriptStore: () => Promise.resolve(new MemoryTranscripts()),
+        createGuard: () => Promise.resolve({
+          guard,
+          nextCall: { model: QWEN, ...HF_PRICES.defaultNextCall },
+        }),
+      });
+      expect(deps.guard).toBe(guard);
+      expect(months).toHaveLength(2);
+      expect(months[0]).toMatch(/^\d{4}-\d{2}$/);
+      expect(months[1]).toMatch(/^\d{4}-\d{2}$/);
+      expect(months[0]).not.toBe(months[1]);
+    } finally {
+      process.env = originalEnv;
+      spy.mockRestore();
     }
   });
 

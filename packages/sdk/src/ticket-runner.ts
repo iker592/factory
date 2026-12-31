@@ -763,7 +763,7 @@ export async function createFirestoreTicketGuard(
     capUsd: readHfMonthlyCapUsd(),
     ...(events !== undefined ? { events } : {}),
   });
-  const model = process.env['HF_NEXT_MODEL'] ?? 'Qwen/Qwen4-35B-A3B';
+  const model = process.env['HF_NEXT_MODEL'] ?? 'deepseek-ai/DeepSeek-V4.1-Flash-1214';
   const tokens = HF_PRICES.defaultNextCall;
   return {
     guard,

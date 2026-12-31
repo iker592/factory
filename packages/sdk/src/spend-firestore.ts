@@ -9,6 +9,7 @@ import { DocumentSpendLedger, type SpendDb, type SpendDoc, type SpendTransaction
 
 interface FirestoreDocRef {
   path: string;
+  id?: string;
 }
 
 interface FirestoreSnapshot {
@@ -22,8 +23,14 @@ interface FirestoreTransaction {
   delete(ref: FirestoreDocRef): unknown;
 }
 
+interface FirestoreCollectionRef {
+  listDocuments?(): Promise<FirestoreDocRef[]>;
+  get?(): Promise<{ docs: Array<{ id?: string; ref?: FirestoreDocRef }> }>;
+}
+
 interface FirestoreDatabase {
   doc(path: string): FirestoreDocRef;
+  collection?(path: string): FirestoreCollectionRef;
   runTransaction<T>(fn: (tx: FirestoreTransaction) => Promise<T>): Promise<T>;
 }
 
@@ -45,8 +52,37 @@ function isFirestoreDatabase(value: unknown): value is FirestoreDatabase {
   return typeof value['doc'] === 'function' && typeof value['runTransaction'] === 'function';
 }
 
-class FirestoreSpendDb implements SpendDb {
+export class FirestoreSpendDb implements SpendDb {
   constructor(private readonly db: FirestoreDatabase) {}
+
+  /**
+   * Enumerate the call ids stored under `spend/{month}/calls`, so reconcile
+   * can find reservations left `usageUnknown` in production.
+   */
+  async listCallIds(month: string): Promise<string[]> {
+    if (this.db.collection === undefined) {
+      throw new Error('Firestore client is missing collection(): cannot list spend call ids');
+    }
+    const collection = this.db.collection(`spend/${month}/calls`);
+    const ids: string[] = [];
+    if (collection.listDocuments !== undefined) {
+      for (const ref of await collection.listDocuments()) {
+        const id = ref.id ?? ref.path.slice(ref.path.lastIndexOf('/') + 1);
+        if (id.length > 0) ids.push(id);
+      }
+    } else if (collection.get !== undefined) {
+      const snapshot = await collection.get();
+      for (const doc of snapshot.docs) {
+        const id = doc.id ?? doc.ref?.id ?? doc.ref?.path.slice(doc.ref.path.lastIndexOf('/') + 1);
+        if (id !== undefined && id.length > 0) ids.push(id);
+      }
+    } else {
+      throw new Error(
+        'Firestore collection spend/{month}/calls supports neither listDocuments() nor get()',
+      );
+    }
+    return ids.sort();
+  }
 
   async transaction<T>(fn: (tx: SpendTransaction) => Promise<T>): Promise<T> {
     return this.db.runTransaction(async (tx): Promise<T> => {
@@ -80,6 +116,17 @@ export async function createFirestoreSpendLedger(): Promise<DocumentSpendLedger>
   const client: unknown = new Ctor();
   if (!isFirestoreDatabase(client)) {
     throw new Error('@google-cloud/firestore client is missing doc or runTransaction');
+  }
+  return new DocumentSpendLedger(new FirestoreSpendDb(client));
+}
+
+/**
+ * Build a ledger over an already-constructed Firestore-like client (tests).
+ * The client must expose `doc`, `runTransaction` and `collection`.
+ */
+export function createFirestoreSpendLedgerFromClient(client: unknown): DocumentSpendLedger {
+  if (!isFirestoreDatabase(client)) {
+    throw new Error('Firestore client is missing doc or runTransaction');
   }
   return new DocumentSpendLedger(new FirestoreSpendDb(client));
 }

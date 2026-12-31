@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from boty_bench.pricing import (
+    DEFAULT_MODEL,
     HF_MODEL_PRICES,
     ModelPrice,
     TokenUsage,
@@ -60,3 +61,13 @@ def test_unknown_model_and_custom_override() -> None:
 
     custom = ModelPrice("custom", "fp8", 1.0, 2.0, 0.1)
     assert abs(calculate_cost_usd("unknown/model", usage, custom_override=custom) - 0.2) < 1e-12
+
+
+def test_default_model_is_the_pinned_deepseek_model() -> None:
+    """The bench default must be the pinned DeepSeek model, never a Qwen default."""
+    assert DEFAULT_MODEL == "deepseek-ai/DeepSeek-V4.1-Flash-1214:together"
+    assert "Qwen" not in DEFAULT_MODEL
+    # The default must be priced, so a default run never reports $0.
+    assert lookup_model_price(DEFAULT_MODEL) is not None
+    usage = TokenUsage(input_tokens=1_000_000, cached_tokens=0, output_tokens=0)
+    assert calculate_cost_usd(DEFAULT_MODEL, usage) > 0.0
